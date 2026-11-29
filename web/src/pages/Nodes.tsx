@@ -32,7 +32,7 @@ function DeleteOptions({ opts, enrolled, category }: { opts: { current: { uninst
 export interface NodeView {
   id: string; name: string; createdAt: string; status: 'online' | 'offline' | 'pending'; enrolled: boolean; installPending: boolean; installExpiresAt: number | null;
   host: string; effectiveHost: string | null; port: number; user: string; pass: string; enabled: boolean;
-  ipv4Extra: string[]; ipv6Enabled: boolean; ipv6Prefix: string; ipv6Count: number; rotationLines: boolean;
+  ipv4Extra: string[]; ipv6Enabled: boolean; ipv6Prefix: string; ipv6Count: number; rotationLines: boolean; ipv4Lines: boolean; updating: boolean; configuring: boolean; sharedName: string | null;
   category: string | null; color: string; lastSeen: number | null; version: string | null; latestVersion: string; updateAvailable: boolean;
   stats: { cpu: number | null; cpus: number; load: number[]; mem: { total: number; used: number } | null; disk: { total: number; used: number } | null; uptime: number; conns: number; total: number; rx: number; tx: number; refused: number; errors: number; smtp?: number; proxy: boolean } | null;
   net: { ipv4: string[]; publicIpv4: string | null; publicIpv6: string | null; v6prefix: string | null; v6mode: 'routed' | 'ndp' | 'failed' | 'none'; v6listed: number; iface: string | null } | null;
@@ -225,6 +225,18 @@ function NodeCard({ n, onChanged, onDetail, onInstall }: { n: NodeView; onChange
       setBusy(false);
     }
   };
+  const useShared = async () => {
+    setBusy(true);
+    try {
+      const r = await api.post<NodeView>(`nodes/${n.id}/shared-category`);
+      toast.success(t('sharedUsed', { name: r.category }));
+      onChanged();
+    } catch (e: any) {
+      toast.error(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
   const getInstall = async () => {
     try {
       onInstall(await api.post<{ command: string; expiresAt: number }>(`nodes/${n.id}/install`));
@@ -261,7 +273,13 @@ function NodeCard({ n, onChanged, onDetail, onInstall }: { n: NodeView; onChange
         <div className="row gap-1" style={{ flexWrap: 'wrap', justifyContent: 'flex-end' }}>
           <Badge tone={STATUS_TONE[n.status]}>{t(`status.${n.status}`)}</Badge>
           {on && !n.enabled && <Badge tone="warn">{t('proxyOff')}</Badge>}
-          {n.updateAvailable && <Badge tone="info" icon="upload">{t('updateAvail', { v: n.latestVersion })}</Badge>}
+          {n.updating ? (
+            <Badge tone="warn"><span className="spinner spinner-sm" /> {t('updating')}</Badge>
+          ) : n.configuring ? (
+            <Badge tone="info"><span className="spinner spinner-sm" /> {t('configuring')}</Badge>
+          ) : (
+            n.updateAvailable && <Badge tone="info" icon="upload">{t('updateAvail', { v: n.latestVersion })}</Badge>
+          )}
           {n.caps && n.caps.node_type !== 'none' && <Badge tone="primary">{t(`type.${n.caps.node_type}`)}</Badge>}
         </div>
       </header>
@@ -295,11 +313,19 @@ function NodeCard({ n, onChanged, onDetail, onInstall }: { n: NodeView; onChange
       <div className="section-box stack-sm" style={{ padding: '0.6rem' }}>
         <div className="row-between text-sm"><span className="text-muted">{t('category')}</span>{n.category ? <Badge tone="primary" icon="layers">{n.category}</Badge> : null}</div>
         {n.category ? (
-          n.sync && <span className={`text-xs ${n.sync.ok ? 'text-muted' : 'error-text'}`}>{t(n.sync.ok ? 'syncOk' : 'syncErr', { msg: n.sync.message })}</span>
+          <>
+            {n.sync && <span className={`text-xs ${n.sync.ok ? 'text-muted' : 'error-text'}`}>{t(n.sync.ok ? 'syncOk' : 'syncErr', { msg: n.sync.message })}</span>}
+            {n.sharedName && n.category !== n.sharedName && (
+              <button className="btn btn-outline btn-sm" onClick={useShared} disabled={busy}><Icon name="layers" size={13} />{t('useShared', { name: n.sharedName })}</button>
+            )}
+          </>
         ) : (
           <>
             <span className="text-xs text-muted">{t('noCategory')}</span>
-            <button className="btn btn-primary btn-sm" onClick={createCategory} disabled={busy}><Icon name="layers" size={13} />{t('createCategory')}</button>
+            <div className="row gap-1" style={{ flexWrap: 'wrap' }}>
+              <button className="btn btn-primary btn-sm" onClick={createCategory} disabled={busy}><Icon name="layers" size={13} />{t('createCategory')}</button>
+              {n.sharedName && <button className="btn btn-outline btn-sm" onClick={useShared} disabled={busy}><Icon name="layers" size={13} />{t('useShared', { name: n.sharedName })}</button>}
+            </div>
           </>
         )}
       </div>
@@ -503,7 +529,7 @@ function IpsTab({ n }: { n: NodeView }) {
 function ConfigTab({ n, onChanged }: { n: NodeView; onChanged: () => void }) {
   const t = useT();
   const { run, busy, setBusy, confirmEl, api } = useNodeActions(n, onChanged);
-  const [f, setF] = useState({ name: n.name, host: n.host, port: String(n.port), ipv6Count: String(n.ipv6Count), ipv4Extra: n.ipv4Extra.join('\n'), ipv6Prefix: n.ipv6Prefix, ipv6Enabled: n.ipv6Enabled, rotationLines: n.rotationLines, color: n.color });
+  const [f, setF] = useState({ name: n.name, host: n.host, port: String(n.port), ipv6Count: String(n.ipv6Count), ipv4Extra: n.ipv4Extra.join('\n'), ipv6Prefix: n.ipv6Prefix, ipv6Enabled: n.ipv6Enabled, rotationLines: n.rotationLines, ipv4Lines: n.ipv4Lines, color: n.color });
   const save = async () => {
     setBusy(true);
     try {
@@ -531,10 +557,11 @@ function ConfigTab({ n, onChanged }: { n: NodeView; onChanged: () => void }) {
         <Field label={t('name')}><input className="input" value={f.name} maxLength={50} onChange={(e) => setF({ ...f, name: e.target.value })} /></Field>
         <Field label={t('port')} hint={t('portHint')}><input className="input" type="number" value={f.port} onChange={(e) => setF({ ...f, port: e.target.value })} /></Field>
         <Field label={t('host')} hint={t('hostHint')}><input className="input mono" value={f.host} placeholder={n.net?.publicIpv4 ?? ''} onChange={(e) => setF({ ...f, host: e.target.value })} /></Field>
-        <Field label={t('ipv6Count')} hint={t('ipv6CountHint')}><input className="input" type="number" min={0} max={5000} value={f.ipv6Count} onChange={(e) => setF({ ...f, ipv6Count: e.target.value })} /></Field>
+        <Field label={t('ipv6Count')} hint={t('ipv6CountHint')}><input className="input" type="number" min={0} max={50000} value={f.ipv6Count} onChange={(e) => setF({ ...f, ipv6Count: e.target.value })} /></Field>
       </div>
       <Switch checked={f.ipv6Enabled} onChange={(v) => setF({ ...f, ipv6Enabled: v })} label={t('ipv6Enabled')} />
       <Switch checked={f.rotationLines} onChange={(v) => setF({ ...f, rotationLines: v })} label={`${t('rotation')} — ${t('rotationHint')}`} />
+      <Switch checked={f.ipv4Lines} onChange={(v) => setF({ ...f, ipv4Lines: v })} label={`${t('ipv4Lines')} — ${t('ipv4LinesHint')}`} />
       <Field label={t('ipv6Prefix')} hint={t('ipv6PrefixHint')}><input className="input mono" value={f.ipv6Prefix} placeholder={n.net?.v6prefix ?? '2a01:4f8:1:2::/64'} onChange={(e) => setF({ ...f, ipv6Prefix: e.target.value })} /></Field>
       <Field label={t('ipv4Extra')} hint={t('ipv4ExtraHint')}><textarea className="input mono" rows={4} value={f.ipv4Extra} onChange={(e) => setF({ ...f, ipv4Extra: e.target.value })} /></Field>
       <div className="row gap-2" style={{ flexWrap: 'wrap' }}>

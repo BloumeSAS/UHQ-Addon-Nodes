@@ -24,7 +24,7 @@ export class PanelService {
       method,
       headers: { 'X-API-Key': key, Accept: 'application/json', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(60_000),
+      signal: AbortSignal.timeout(180_000),
     });
     const json: any = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(json?.message ? String(json.message) : `HTTP ${res.status}`);
@@ -37,6 +37,11 @@ export class PanelService {
 
   createCategory(nodeId: string, name: string, color: string) {
     return this.call<{ name: string }>('POST', 'category', { nodeId, name, color }).then((r) => r.name);
+  }
+
+  /** Catégorie commune : créée si elle n'existe pas, sinon réutilisée telle quelle. */
+  sharedCategory(name: string) {
+    return this.call<{ name: string }>('POST', 'category', { shared: true, name }).then((r) => r.name);
   }
 
   sync(nodeId: string, pool: string, online: boolean, lines: SyncLine[]) {

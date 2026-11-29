@@ -79,6 +79,12 @@ export class NodesController {
     return this.nodes.createCategory(id);
   }
 
+  @Post('nodes/:id/shared-category')
+  async sharedCategory(@Req() req: Request, @Param('id') id: string) {
+    await this.admin(req);
+    return this.nodes.useSharedCategory(id);
+  }
+
   @Post('nodes/:id/sync')
   async sync(@Req() req: Request, @Param('id') id: string) {
     await this.admin(req);

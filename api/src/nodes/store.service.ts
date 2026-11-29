@@ -22,6 +22,8 @@ export interface NodesSettings {
   extraAllowedIps: string;
   /** Une node à jour est mise à jour automatiquement dès qu'une nouvelle version de l'agent est disponible. */
   autoUpdate: boolean;
+  /** Catégorie COMMUNE à plusieurs nodes (nom) : créée dans le panel au premier usage. Vide = chaque node a sa catégorie. */
+  sharedCategory: string;
   /** Sans nouvelles de la node depuis N s : hors ligne (ses IP ne sont plus utilisées). */
   offlineAfterSec: number;
   /** Une IPv6 qui vise un site sans IPv6 sort par l'IPv4 de la node (sinon la connexion échoue). */
@@ -41,6 +43,7 @@ export const DEFAULT_SETTINGS: NodesSettings = {
   autoUpdate: false,
   offlineAfterSec: 30,
   v6FallbackV4: true,
+  sharedCategory: '',
 };
 
 export interface NodeStats {
@@ -106,6 +109,8 @@ export interface NodeRec {
   ipv6List: string[];
   ipv6ListPrefix: string | null;
   rotationLines: boolean;
+  /** Lignes IPv4 dans le pool (désactivé : seules les IPv6 servent de sortie). */
+  ipv4Lines?: boolean;
   configVersion: number;
   // ── Catégorie du panel ──
   category: string | null;
@@ -124,6 +129,10 @@ export interface NodeRec {
   results: { id: string; action: string; ok: boolean; message: string; at: number }[];
   sync: { at: number; ok: boolean; total: number; message: string; sig: string } | null;
   lastUpdateAt: number | null;
+  /** Démarrage de l'agent et préparation du réseau en cours (badge « mise à jour / configuration »). */
+  agentStartedAt?: number | null;
+  settling?: boolean;
+  appliedVersion?: number;
 }
 
 interface StoreData {

@@ -8,6 +8,8 @@ import { DEFAULT_SETTINGS, NodeCaps, NodeNet, NodeRec, NodesSettings, NodeStats,
 
 export const AGENT_FILES = ['agent.js', 'Dockerfile', 'update.sh', 'uninstall.sh'] as const;
 const INSTALL_TTL_MS = 2 * 3600_000;
+/** Adresses IPv6 listées par node (une ligne du pool chacune). */
+const MAX_V6 = 50_000;
 const HISTORY_MAX = 1440; // 24 h à 1 point par minute
 const ACTIONS = ['restart', 'update', 'resync', 'uninstall', 'diagnose'] as const;
 export type NodeAction = (typeof ACTIONS)[number];
@@ -166,9 +168,10 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
     if (input.publicUrl !== undefined) s.publicUrl = url(input.publicUrl);
     if (input.addonUrl !== undefined) s.addonUrl = url(input.addonUrl);
     if (input.defaultPort !== undefined) s.defaultPort = this.port(input.defaultPort);
-    if (input.ipv6Count !== undefined) s.ipv6Count = Math.min(5000, Math.max(0, Math.round(Number(input.ipv6Count) || 0)));
+    if (input.ipv6Count !== undefined) s.ipv6Count = Math.min(MAX_V6, Math.max(0, Math.round(Number(input.ipv6Count) || 0)));
     if (input.offlineAfterSec !== undefined) s.offlineAfterSec = Math.min(600, Math.max(15, Math.round(Number(input.offlineAfterSec) || 30)));
     for (const k of ['rotationLines', 'restrictToPanel', 'autoUpdate', 'v6FallbackV4'] as const) if (input[k] !== undefined) s[k] = !!input[k];
+    if (input.sharedCategory !== undefined) s.sharedCategory = String(input.sharedCategory ?? '').replace(/[^\p{L}\p{N} ._()\-#]/gu, '').trim().slice(0, 60);
     if (input.extraAllowedIps !== undefined) {
       const ips = String(input.extraAllowedIps).split(/[\s,;]+/).filter(Boolean);
       const bad = ips.find((ip) => !net.isIP(ip));
@@ -202,8 +205,18 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** Vue publique (admin) d'une node : jamais le secret ni l'empreinte du jeton. */
+  /** Mise à jour lancée et pas encore terminée (nouvel agent démarré ET réseau prêt), 15 min au plus. */
+  updating(n: NodeRec): boolean {
+    if (!n.lastUpdateAt || Date.now() - n.lastUpdateAt > 15 * 60_000) return false;
+    if (n.commands.some((c) => c.action === 'update')) return true;
+    return !n.agentStartedAt || n.agentStartedAt < n.lastUpdateAt || !!n.settling || this.status(n) !== 'online';
+  }
+
   view(n: NodeRec, detail = false) {
-    const lines = this.lines(n);
+    const lines = detail ? this.lines(n) : [];
+    const counts = detail
+      ? { v4: lines.filter((l) => net.isIPv4(l.egress) && !l.rotate).length, v6: lines.filter((l) => net.isIPv6(l.egress) && !l.rotate).length }
+      : this.lineCounts(n);
     return {
       id: n.id,
       name: n.name,
@@ -234,7 +247,11 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
       hostInfo: n.hostInfo,
       country: n.country,
       caps: n.caps ?? null,
-      ipCount: { v4: lines.filter((l) => net.isIPv4(l.egress) && !l.rotate).length, v6: lines.filter((l) => net.isIPv6(l.egress) && !l.rotate).length },
+      ipCount: counts,
+      ipv4Lines: n.ipv4Lines !== false,
+      updating: this.updating(n),
+      configuring: this.status(n) === 'online' && (!!n.settling || (n.appliedVersion !== undefined && n.appliedVersion !== n.configVersion)),
+      sharedName: this.settings.sharedCategory || null,
       sync: n.sync ? { at: n.sync.at, ok: n.sync.ok, total: n.sync.total, message: n.sync.message } : null,
       results: n.results.slice(-10),
       pendingCommands: n.commands.map((c) => c.action),
@@ -369,9 +386,10 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
       if (raw && !normalizePrefix(raw)) throw new BadRequestException('Préfixe IPv6 invalide (ex. 2a01:4f8:1:2::/64, de /48 à /64)');
       n.ipv6Prefix = raw ? normalizePrefix(raw)! : '';
     }
-    if (input.ipv6Count !== undefined) n.ipv6Count = Math.min(5000, Math.max(0, Math.round(Number(input.ipv6Count) || 0)));
+    if (input.ipv6Count !== undefined) n.ipv6Count = Math.min(MAX_V6, Math.max(0, Math.round(Number(input.ipv6Count) || 0)));
     if (input.ipv6Enabled !== undefined) n.ipv6Enabled = !!input.ipv6Enabled;
     if (input.rotationLines !== undefined) n.rotationLines = !!input.rotationLines;
+    if (input.ipv4Lines !== undefined) n.ipv4Lines = !!input.ipv4Lines;
     if (input.enabled !== undefined) n.enabled = !!input.enabled;
     if (input.color !== undefined && /^#[0-9a-f]{6}$/i.test(String(input.color))) n.color = String(input.color);
     this.ensureV6List(n);
@@ -460,6 +478,18 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
     this.store.persist();
   }
 
+  /** Rattache la node à la catégorie COMMUNE (créée dans le panel si besoin) : plusieurs nodes / pays dans une seule catégorie. */
+  async useSharedCategory(id: string) {
+    const n = this.get(id);
+    const name = this.settings.sharedCategory;
+    if (!name) throw new BadRequestException('Aucune catégorie commune : renseignez son nom dans Paramètres → Extensions → Nodes.');
+    n.category = await this.panel.sharedCategory(name);
+    n.sync = null;
+    this.store.persist();
+    await this.syncNode(n, true);
+    return this.view(n);
+  }
+
   async createCategory(id: string) {
     const n = this.get(id);
     if (n.category) {
@@ -491,7 +521,7 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
     });
     const out: (SyncLine & { username: string; rotate?: boolean })[] = [];
     // Node IPv6 seule : aucune ligne IPv4 (l'adresse de l'interface n'est pas une sortie publique).
-    const v4 = n.caps?.node_type === 'ipv6-only' ? [] : [...new Set([...(n.net.ipv4 ?? []), ...n.ipv4Extra])];
+    const v4 = n.caps?.node_type === 'ipv6-only' || n.ipv4Lines === false ? [] : [...new Set([...(n.net.ipv4 ?? []), ...n.ipv4Extra])];
     for (const ip of v4) out.push(make(`${n.user}-ip-${ip}`, isPublic4(ip) ? ip : n.net.publicIpv4 || ip));
     const v6ok = n.ipv6Enabled && (n.net.v6mode === 'routed' || n.net.v6mode === 'ndp');
     if (v6ok) for (const ip of n.ipv6List) out.push(make(`${n.user}-ip-${ip.replace(/:/g, '_')}`, ip));
@@ -500,6 +530,14 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
       if (v6ok && n.ipv6List.length) out.push(make(`${n.user}-v6`, n.net.publicIpv6 || n.ipv6List[0], true));
     }
     return out;
+  }
+
+  /** Nombre de lignes sans les construire (liste des nodes rafraîchie toutes les 5 s, jusqu'à 50 000 IP par node). */
+  private lineCounts(n: NodeRec) {
+    if (!(n.host || n.net?.publicIpv4 || n.net?.publicIpv6) || !n.net) return { v4: 0, v6: 0 };
+    const v4 = n.caps?.node_type === 'ipv6-only' || n.ipv4Lines === false ? 0 : new Set([...(n.net.ipv4 ?? []), ...n.ipv4Extra]).size;
+    const v6ok = n.ipv6Enabled && (n.net.v6mode === 'routed' || n.net.v6mode === 'ndp');
+    return { v4, v6: v6ok ? n.ipv6List.length : 0 };
   }
 
   /** Envoie au panel les lignes de la node (si elle a une catégorie). Une seule synchronisation à la fois par node. */
@@ -652,6 +690,7 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
       ipv6Enabled: n.ipv6Enabled,
       ipv6Prefix: n.ipv6Prefix,
       ipv6List: n.ipv6List,
+      rotate: n.rotationLines,
       v6FallbackV4: s.v6FallbackV4 && n.caps?.node_type !== 'ipv6-only',
     };
   }
@@ -660,6 +699,9 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
     const wasOnline = this.status(n) === 'online';
     n.lastSeen = Date.now();
     n.version = String(body?.version ?? '').slice(0, 20) || n.version;
+    if (typeof body?.startedAt === 'number' && Number.isFinite(body.startedAt)) n.agentStartedAt = body.startedAt;
+    n.settling = body?.settling === true;
+    n.appliedVersion = Number(body?.configVersion ?? 0);
     const st = body?.stats ?? {};
     const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
     const stats: NodeStats = {

@@ -8,7 +8,9 @@
  *  - Sert un proxy HTTP (CONNECT + requêtes absolues) authentifié, limité aux IP du panel, qui SORT par l'IP demandée.
  * Aucune dépendance npm : Node.js seul.
  */
-const AGENT_VERSION = '1.4.1';
+const AGENT_VERSION = '1.5.0';
+// Résolutions DNS / sockets : la réserve de fils de libuv (4 par défaut) limitait le nombre de connexions ouvertes en parallèle.
+process.env.UV_THREADPOOL_SIZE = process.env.UV_THREADPOOL_SIZE || '64';
 
 const fs = require('fs');
 const os = require('os');
@@ -22,6 +24,9 @@ const { execFile } = require('child_process');
 const DATA = '/data';
 const STATE_FILE = `${DATA}/agent.json`;
 const ENROLL_FILE = `${DATA}/enroll.json`;
+const CONFIG_FILE = `${DATA}/config.json`; // dernière configuration reçue : au redémarrage, le réseau est préparé UNE fois, directement avec elle
+const STARTED_AT = Date.now();
+let settling = true; // préparation du réseau en cours (badge « configuration » du panel)
 const HOST_DATA = process.env.HOST_DATA || '/opt/uhq-node';
 const CONTAINER = 'uhq-node';
 
@@ -342,8 +347,10 @@ async function tryPrefix(p) {
   } catch {}
   const b = await sh('ip', ['-6', '-force', '-batch', '-'], list.map((a) => `addr replace ${a}/128 dev ${iface} nodad`).join('\n') + '\n');
   if (!b.ok) log('warn', `IPv6 : ajout des adresses sur ${iface} : ${b.out.slice(0, 300)}`);
-  await new Promise((res) => setTimeout(res, 1500));
-  const p3 = await probe6(list[Math.floor(Math.random() * list.length)]);
+  // Le noyau a besoin d'un instant pour des milliers d'adresses ; jusqu'à 3 adresses testées (une seule réussite suffit).
+  await new Promise((res) => setTimeout(res, Math.min(8000, 1500 + list.length / 5)));
+  let p3 = { ok: false, why: '' };
+  for (let i = 0; i < 3 && !p3.ok; i++) p3 = await probe6(list[Math.floor(Math.random() * list.length)]);
   if (p3.ok) {
     v6mode = 'ndp';
     v6set = new Set(list);
@@ -561,9 +568,78 @@ async function teardownNetwork() {
 
 const allowed = () => new Set((config && config.allowIps) || []);
 
+// ── Rotation : avec config.rotate, CHAQUE connexion sort par une autre adresse (identifiants -v4 / -v6 ET lignes par IP). ──
+let rot4 = 0;
+let rot6 = []; // file des adresses listées : la prochaine est celle qui n'a pas servi depuis le plus longtemps
+const inUse = new Map(); // adresse → connexions ouvertes
+const usedV6 = new Set(); // adresses posées déjà utilisées, à remplacer (mode « adresses posées »)
+function nextV4() {
+  rot4 = (rot4 + 1) % Math.max(1, net4.length);
+  return net4[rot4];
+}
+function nextV6(whole) {
+  if (whole) return randomInPrefix(v6prefix);
+  if (!rot6.length) rot6 = [...v6set];
+  if (!rot6.length) return null;
+  const ip = rot6.shift();
+  rot6.push(ip);
+  return ip;
+}
+/** Mode « adresses posées » + rotation : toutes les 3 s, les adresses utilisées (et libres) sont remplacées par des neuves du préfixe. */
+let refreshing = false;
+async function refreshUsed() {
+  if (refreshing || !config || !config.rotate || !v6assigned || !usedV6.size) return;
+  refreshing = true;
+  try {
+    const old = [...usedV6].filter((a) => !inUse.get(a)).slice(0, 2000);
+    if (!old.length) return;
+    const fresh = old.map(() => randomInPrefix(v6prefix));
+    const dev = iface || defaultIface();
+    const cmds = [...fresh.map((a) => `addr replace ${a}/128 dev ${dev} nodad`), ...old.map((a) => `addr del ${a}/128 dev ${dev}`)];
+    await sh('ip', ['-6', '-force', '-batch', '-'], cmds.join('\n') + '\n');
+    for (const a of old) {
+      usedV6.delete(a);
+      v6set.delete(a);
+    }
+    for (const a of fresh) v6set.add(a);
+    rot6 = rot6.filter((a) => v6set.has(a)).concat(fresh);
+    try {
+      writeJson(ASSIGNED_FILE, [...v6set]);
+    } catch {}
+  } finally {
+    refreshing = false;
+  }
+}
+setInterval(() => void refreshUsed().catch(() => {}), 3000).unref();
+
+// ── Cache DNS (c-ares, asynchrone) : évite une résolution système par connexion. ──
+const resolver = new dns.Resolver({ timeout: 3000, tries: 2 });
+const dnsCache = new Map();
+function resolveCached(host, family) {
+  if (net.isIP(host)) return Promise.resolve(net.isIP(host) === family ? host : null);
+  const key = `${family}|${host}`;
+  const hit = dnsCache.get(key);
+  if (hit && hit.exp > Date.now()) return Promise.resolve(hit.list.length ? hit.list[Math.floor(Math.random() * hit.list.length)] : null);
+  return new Promise((resolve) => {
+    const fn = family === 6 ? 'resolve6' : 'resolve4';
+    resolver[fn](host, { ttl: true }, (err, recs) => {
+      if (err && err.code !== 'ENODATA' && err.code !== 'ENOTFOUND') {
+        // Résolveur injoignable : repli sur la résolution système.
+        return dns.lookup(host, { family }, (e2, a) => resolve(e2 ? null : a));
+      }
+      const list = (recs || []).map((r) => r.address);
+      const ttl = Math.min(300, Math.max(30, ...(recs || []).map((r) => r.ttl || 0)));
+      dnsCache.set(key, { list, exp: Date.now() + ttl * 1000 });
+      if (dnsCache.size > 20000) dnsCache.clear();
+      resolve(list.length ? list[Math.floor(Math.random() * list.length)] : null);
+    });
+  });
+}
+
 /** Choisit l'adresse de sortie d'après l'identifiant : base, base-v4, base-v6, base-ip-<ip> (IPv6 : ":" remplacés par "_"). */
 function egressFor(username) {
   const base = config.user;
+  const rotate = !!config.rotate;
   // Tout le préfixe est utilisable en mode routé et avec ndppd ; seulement les adresses listées en repli NDP.
   const whole = v6mode === 'routed' || (v6mode === 'ndp' && !v6set.listedOnly);
   const v6ok = (ip) => (whole ? inPrefix(ip, v6prefix) : v6mode === 'ndp' && v6set.has(ip));
@@ -572,23 +648,21 @@ function egressFor(username) {
     if (net4.length) return { ip: net4[Math.floor(Math.random() * net4.length)], family: 4 };
     username = `${base}-v6`;
   }
-  if (username === `${base}-v4`) {
-    if (!net4.length) return null;
-    return { ip: net4[Math.floor(Math.random() * net4.length)], family: 4 };
-  }
-  if (username === `${base}-v6`) {
-    if (whole) return { ip: randomInPrefix(v6prefix), family: 6 };
-    if (v6mode === 'ndp' && v6set.size) {
-      const l = [...v6set];
-      return { ip: l[Math.floor(Math.random() * l.length)], family: 6 };
-    }
-    return null;
-  }
+  const v6any = whole || (v6mode === 'ndp' && v6set.size > 0);
+  if (username === `${base}-v4`) return net4.length ? { ip: nextV4(), family: 4 } : null;
+  if (username === `${base}-v6`) return v6any ? { ip: nextV6(whole), family: 6 } : null;
   const pre = `${base}-ip-`;
   if (!username.startsWith(pre)) return null;
   const ip = username.slice(pre.length).replace(/_/g, ':');
-  if (net.isIPv4(ip)) return net4.includes(ip) ? { ip, family: 4 } : null;
-  if (net.isIPv6(ip) && v6ok(ip)) return { ip, family: 6 };
+  if (net.isIPv4(ip)) {
+    if (rotate && net4.length) return { ip: nextV4(), family: 4 };
+    return net4.includes(ip) ? { ip, family: 4 } : null;
+  }
+  if (net.isIPv6(ip)) {
+    // Rotation : la ligne n'est qu'un emplacement, chaque connexion prend l'adresse suivante (jamais deux fois de suite la même).
+    if (rotate && v6any) return { ip: nextV6(whole), family: 6 };
+    if (v6ok(ip)) return { ip, family: 6 };
+  }
   return null;
 }
 
@@ -610,16 +684,25 @@ function deny(sock, code, text) {
 function dial(host, port, egress) {
   return new Promise((resolve, reject) => {
     const tryFamily = (family, localAddress) => {
-      dns.lookup(host, { family }, (err, address) => {
-        if (err) {
+      resolveCached(host, family).then((address) => {
+        if (!address) {
           if (family === 6 && config.v6FallbackV4 !== false && net4.length) return tryFamily(4, net4[0]);
-          return reject(err);
+          return reject(new Error(`pas d'adresse IPv${family} pour ${host}`));
         }
         // Jamais vers le serveur lui-même ni son réseau privé (loopback, RFC 1918, ULA, lien local, CGNAT, multicast).
         if (net.isIPv4(address) ? !isPublic4(address) : !isGlobal6(address)) return reject(new Error('destination interdite'));
         const up = net.connect({ host: address, port, localAddress, family });
         up.setNoDelay(true);
-        const t = setTimeout(() => up.destroy(new Error('timeout')), 15000);
+        if (family === 6) {
+          inUse.set(localAddress, (inUse.get(localAddress) || 0) + 1);
+          if (v6assigned && config.rotate) usedV6.add(localAddress);
+          up.once('close', () => {
+            const n = (inUse.get(localAddress) || 1) - 1;
+            if (n > 0) inUse.set(localAddress, n);
+            else inUse.delete(localAddress);
+          });
+        }
+        const t = setTimeout(() => up.destroy(new Error('timeout')), 10000);
         up.once('connect', () => {
           clearTimeout(t);
           resolve(up);
@@ -653,6 +736,7 @@ function pipeCounted(a, b) {
 
 function handle(sock) {
   sock.on('error', () => {});
+  sock.setNoDelay(true);
   const src = String(sock.remoteAddress || '').replace(/^::ffff:/, '');
   const allow = allowed();
   if (allow.size && !allow.has(src)) {
@@ -924,6 +1008,8 @@ async function flush() {
     const body = {
       version: AGENT_VERSION,
       configVersion: config ? config.version : 0,
+      startedAt: STARTED_AT,
+      settling,
       stats: {
         cpu: cpuPercent(),
         cpus: os.cpus().length,
@@ -952,7 +1038,13 @@ async function flush() {
       const netChanged = JSON.stringify([r.config.ipv4Extra, r.config.ipv6Prefix, r.config.ipv6List, r.config.ipv6Enabled]) !== netKey;
       config = r.config;
       netKey = JSON.stringify([config.ipv4Extra, config.ipv6Prefix, config.ipv6List, config.ipv6Enabled]);
-      if (netChanged) await setupNetwork();
+      try {
+        writeJson(CONFIG_FILE, config);
+      } catch {}
+      if (netChanged) {
+        settling = true;
+        await setupNetwork().finally(() => (settling = false));
+      }
       applyProxy();
     }
     for (const c of (r && r.commands) || []) void runCommand(c);
@@ -962,8 +1054,16 @@ async function flush() {
 
 async function main() {
   log('info', `UHQ Node Agent ${AGENT_VERSION} — démarrage.`);
+  // Dernière configuration connue : réseau préparé une seule fois avec la bonne liste, proxy servi dès le démarrage.
+  const saved = state ? readJson(CONFIG_FILE) : null;
+  if (saved && saved.version) {
+    config = saved;
+    netKey = JSON.stringify([config.ipv4Extra, config.ipv6Prefix, config.ipv6List, config.ipv6Enabled]);
+  }
   // Réseau préparé AVANT l'inscription : les capacités détectées (type, IPv4, préfixe IPv6, mode) partent dès la poignée de main.
   await setupNetwork().catch((e) => log('error', `Réseau : ${e.message}`));
+  if (config) applyProxy();
+  settling = false;
   while (!state) {
     try {
       await enroll();
