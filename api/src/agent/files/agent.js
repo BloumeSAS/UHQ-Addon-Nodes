@@ -8,7 +8,7 @@
  *  - Sert un proxy HTTP (CONNECT + requêtes absolues) authentifié, limité aux IP du panel, qui SORT par l'IP demandée.
  * Aucune dépendance npm : Node.js seul.
  */
-const AGENT_VERSION = '1.3.0';
+const AGENT_VERSION = '1.3.1';
 
 const fs = require('fs');
 const os = require('os');
@@ -296,7 +296,7 @@ async function probe6(addr) {
 let v6assigned = false;
 /** Retire les adresses posées sur l'interface par le repli « adresses posées ». */
 async function removeAssigned(list) {
-  if (list.length) await sh('ip', ['-force', '-batch', '-'], list.map((a) => `-6 addr del ${a}/128 dev ${iface || defaultIface()}`).join('\n') + '\n');
+  if (list.length) await sh('ip', ['-6', '-force', '-batch', '-'], list.map((a) => `addr del ${a}/128 dev ${iface || defaultIface()}`).join('\n') + '\n');
   v6assigned = false;
 }
 
@@ -471,7 +471,7 @@ async function setupNetwork() {
         //    lui-même aux demandes de voisinage, comme pour l'adresse principale. Seules ces adresses sont alors utilisées.
         const list = [...v6set];
         if (list.length) {
-          const b = await sh('ip', ['-force', '-batch', '-'], list.map((a) => `-6 addr replace ${a}/128 dev ${iface} nodad`).join('\n') + '\n');
+          const b = await sh('ip', ['-6', '-force', '-batch', '-'], list.map((a) => `addr replace ${a}/128 dev ${iface} nodad`).join('\n') + '\n');
           if (!b.ok) log('warn', `IPv6 : ajout des adresses sur ${iface} : ${b.out.slice(0, 300)}`);
           await new Promise((r) => setTimeout(r, 1500));
           const p3 = await probe6(list[Math.floor(Math.random() * list.length)]);
