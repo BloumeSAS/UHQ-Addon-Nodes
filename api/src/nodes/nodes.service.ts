@@ -651,7 +651,9 @@ echo "   Pensez à ouvrir le port TCP $PORT dans le pare-feu de votre hébergeur
     // Passage hors ligne : les IP de la node ne sont plus choisies par le moteur.
     for (const n of Object.values(this.store.data.nodes)) {
       if (n.install && n.install.expiresAt < Date.now() - 86_400_000) n.install = null;
-      void this.syncNode(n);
+      // Toutes les 2 min, l'état des lignes est réaffirmé même sans changement : le moteur du panel peut avoir marqué une ligne
+      // hors service après des échecs passagers ; c'est l'addon (node en ligne ou non) qui fait foi.
+      void this.syncNode(n, !n.sync || Date.now() - n.sync.at > 120_000);
     }
   }
 
