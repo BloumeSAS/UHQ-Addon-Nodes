@@ -337,6 +337,8 @@ function dial(host, port, egress) {
           if (family === 6 && config.v6FallbackV4 !== false && net4.length) return tryFamily(4, net4[0]);
           return reject(err);
         }
+        // Jamais vers le serveur lui-même ni son réseau privé (loopback, RFC 1918, ULA, lien local, CGNAT, multicast).
+        if (net.isIPv4(address) ? !isPublic4(address) : !isGlobal6(address)) return reject(new Error('destination interdite'));
         const up = net.connect({ host: address, port, localAddress, family });
         up.setNoDelay(true);
         const t = setTimeout(() => up.destroy(new Error('timeout')), 15000);
