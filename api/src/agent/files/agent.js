@@ -8,7 +8,7 @@
  *  - Sert un proxy HTTP (CONNECT + requêtes absolues) authentifié, limité aux IP du panel, qui SORT par l'IP demandée.
  * Aucune dépendance npm : Node.js seul.
  */
-const AGENT_VERSION = '1.4.0';
+const AGENT_VERSION = '1.4.1';
 
 const fs = require('fs');
 const os = require('os');
@@ -286,7 +286,8 @@ async function probe6(addr) {
   for (const url of ['http://api6.ipify.org', 'http://ipv6.icanhazip.com']) {
     try {
       const ip = (await fetchText(url, addr, 6, 5000)).trim();
-      if (ip === addr || inPrefix(ip, v6prefix)) return { ok: true, why: '' };
+      // Seule la sortie avec CETTE adresse compte : une réponse vue depuis l'adresse principale (même préfixe) serait un faux succès.
+      if (net.isIPv6(ip) && v6big(ip) === v6big(addr)) return { ok: true, why: '' };
       why = `sortie vue comme ${ip}`;
     } catch (e) {
       why = e.code || e.message;
@@ -298,6 +299,7 @@ async function probe6(addr) {
 let v6assigned = false;
 let v6reason = ''; // filtered (seule l'adresse principale sort) | no_ipv6 (rien ne sort) | ''
 const ASSIGNED_FILE = `${DATA}/assigned6.json`;
+const PREFIX_FILE = `${DATA}/prefix6.json`; // dernier préfixe qui a fonctionné : essayé en premier (sinon /48 et /64 alternent à chaque nouvelle liste du panel)
 /** Retire les adresses posées sur l'interface par le repli « adresses posées ». */
 async function removeAssigned(list) {
   if (list.length) await sh('ip', ['-6', '-force', '-batch', '-'], list.map((a) => `addr del ${a}/128 dev ${iface || defaultIface()}`).join('\n') + '\n');
@@ -515,12 +517,20 @@ async function setupNetwork() {
       if (!base.ok) log('warn', `IPv6 : l'adresse principale ${publicIpv6} ne sort pas non plus (${base.why}) — connectivité IPv6 du serveur à vérifier.`);
     }
     // Préfixes candidats : celui imposé, sinon le plus large détecté (/48, /56…) puis le /64 de l'adresse principale.
-    const cands = [widest];
+    let cands = [widest];
     if (!forced && main && widest.len < 64) cands.push(makePrefix(main.address, 64));
+    const last = readJson(PREFIX_FILE);
+    const lastIdx = last ? cands.findIndex((c) => prefixStr(c) === last.prefix) : -1;
+    if (lastIdx > 0) cands = [cands[lastIdx], ...cands.filter((_, i) => i !== lastIdx)];
     for (const cand of cands) {
       v6prefix = cand;
       v6set = new Set((want.ipv6List || []).filter((a) => inPrefix(a, cand)));
-      if (await tryPrefix(cand)) break;
+      if (await tryPrefix(cand)) {
+        try {
+          writeJson(PREFIX_FILE, { prefix: prefixStr(cand) });
+        } catch {}
+        break;
+      }
       await sh('ip', ['-6', 'route', 'del', 'local', prefixStr(cand), 'dev', 'lo']);
     }
     if (v6mode === 'none') {
