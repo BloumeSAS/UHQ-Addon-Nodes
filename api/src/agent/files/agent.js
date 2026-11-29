@@ -8,7 +8,7 @@
  *  - Sert un proxy HTTP (CONNECT + requêtes absolues) authentifié, limité aux IP du panel, qui SORT par l'IP demandée.
  * Aucune dépendance npm : Node.js seul.
  */
-const AGENT_VERSION = '1.0.0';
+const AGENT_VERSION = '1.1.0';
 
 const fs = require('fs');
 const os = require('os');
@@ -130,11 +130,11 @@ function fetchText(url, localAddress, family, timeoutMs = 8000) {
   });
 }
 
-// ───────────────────────────── IPv6 ─────────────────────────────
+// ───────────────────────────── IPv6 (préfixes /48 à /64) ─────────────────────────────
 
 /** Adresse IPv6 → 8 groupes de 16 bits. */
 function v6groups(addr) {
-  let a = addr.split('%')[0];
+  const a = String(addr).split('%')[0];
   if (a.includes('.')) return null;
   const [head, tail] = a.split('::');
   const h = head ? head.split(':') : [];
@@ -143,39 +143,57 @@ function v6groups(addr) {
   const g = [...h, ...Array(Math.max(0, fill)).fill('0'), ...t].map((x) => parseInt(x || '0', 16));
   return g.length === 8 && g.every((x) => x >= 0 && x <= 0xffff) ? g : null;
 }
-const v6str = (g) => g.map((x) => x.toString(16)).join(':');
-/** Préfixe /64 (4 premiers groupes) d'une adresse, ex. "2a01:4f8:1:2". */
-function prefix64(addr) {
+const v6big = (addr) => {
   const g = v6groups(addr);
-  return g ? g.slice(0, 4).map((x) => x.toString(16)).join(':') : null;
+  return g ? g.reduce((acc, x) => (acc << 16n) | BigInt(x), 0n) : null;
+};
+const bigv6 = (b) => {
+  const g = [];
+  for (let i = 7; i >= 0; i--) g.push(Number((b >> BigInt(i * 16)) & 0xffffn).toString(16));
+  return g.join(':');
+};
+/** Préfixe { base, len } normalisé (bits hors préfixe à zéro). */
+function makePrefix(addr, len) {
+  const b = v6big(addr);
+  if (b == null || !(len >= 32 && len <= 64)) return null;
+  const host = 128n - BigInt(len);
+  return { base: (b >> host) << host, len };
 }
+const prefixStr = (p) => (p ? `${bigv6(p.base).replace(/(^|:)0(:0)+$/, '$1:').replace(/:{3,}/, '::')}/${p.len}` : null);
 function randomInPrefix(p) {
-  const g = p.split(':').map((x) => parseInt(x, 16));
-  const r = crypto.randomBytes(8);
-  for (let i = 0; i < 4; i++) g.push(r.readUInt16BE(i * 2));
-  if (g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] <= 1) g[7] = 2 + (r[0] % 200);
-  return v6str(g);
+  const host = 128n - BigInt(p.len);
+  let r = BigInt('0x' + crypto.randomBytes(16).toString('hex')) & ((1n << host) - 1n);
+  if (r < 2n) r += 2n; // jamais l'adresse « réseau » ni ::1
+  return bigv6(p.base | r);
 }
 function inPrefix(addr, p) {
-  return !!p && prefix64(addr) === p;
+  if (!p) return false;
+  const b = v6big(addr);
+  const host = 128n - BigInt(p.len);
+  return b != null && b >> host === p.base >> host;
 }
 
 // ───────────────────────────── état ─────────────────────────────
 
 let state = readJson(STATE_FILE); // { base, nodeId, secret }
 let config = null; // poussée par l'addon
-let net4 = []; // IPv4 publiques utilisables pour sortir
-let v6prefix = null; // préfixe /64 utilisable
+let net4 = []; // IPv4 utilisables pour sortir
+let v6prefix = null; // { base, len }
 let v6mode = 'none'; // routed | ndp | failed | none
-let v6set = new Set(); // adresses IPv6 « listées » (mode ndp : seules utilisables)
+let v6set = new Set(); // adresses IPv6 listées (repli NDP sans ndppd)
+let v6gateway = null;
+let v6repaired = false;
+let smtpFirewall = false;
+let ndppd = null; // processus ndppd (mode « sur le lien »)
 let publicIpv4 = null;
 let publicIpv6 = null;
 let iface = null;
 const results = [];
-const counters = { active: 0, total: 0, rx: 0, tx: 0, refused: 0, errors: 0 };
+const counters = { active: 0, total: 0, rx: 0, tx: 0, refused: 0, errors: 0, smtp: 0 };
 let server = null;
 let serverPort = null;
 let netKey = '';
+const SMTP_PORTS = new Set([25, 465, 587]);
 
 function defaultIface() {
   try {
@@ -185,7 +203,14 @@ function defaultIface() {
       if (p[1] === '00000000' && p[0]) return p[0];
     }
   } catch {}
-  return Object.keys(os.networkInterfaces()).find((n) => n !== 'lo' && !n.startsWith('docker') && !n.startsWith('br-') && !n.startsWith('veth')) || 'eth0';
+  try {
+    // IPv6 seul : interface de la route par défaut IPv6.
+    for (const l of fs.readFileSync('/proc/net/ipv6_route', 'utf8').split('\n')) {
+      const p = l.trim().split(/\s+/);
+      if (p[0] === '00000000000000000000000000000000' && p[1] === '00' && p[9] && p[9] !== 'lo') return p[9];
+    }
+  } catch {}
+  return Object.keys(os.networkInterfaces()).find((n) => n !== 'lo' && !/^(docker|br-|veth|uvpn)/.test(n)) || 'eth0';
 }
 
 function isPublic4(ip) {
@@ -197,32 +222,157 @@ function isPublic4(ip) {
   if (a === 169 && b === 254) return false;
   return true;
 }
+/** IPv6 publique (2000::/3) : exclut lien-local, ULA (fc00::/7, dont fd00::), loopback, documentation. */
 function isGlobal6(ip) {
   const g = v6groups(ip);
   if (!g) return false;
-  return (g[0] & 0xe000) === 0x2000; // 2000::/3
+  if (g[0] === 0x2001 && g[1] === 0x0db8) return false;
+  return (g[0] & 0xe000) === 0x2000;
 }
 
+/** IPv4 publiques et adresses IPv6 globales (avec leur longueur de préfixe) des interfaces physiques. */
 function scanInterfaces() {
   const v4 = [];
   const v6 = [];
   for (const [name, list] of Object.entries(os.networkInterfaces())) {
-    if (name === 'lo' || name.startsWith('docker') || name.startsWith('br-') || name.startsWith('veth') || name.startsWith('uvpn')) continue;
+    if (name === 'lo' || /^(docker|br-|veth|uvpn|virbr|tun|wg)/.test(name)) continue;
     for (const a of list || []) {
       if (a.internal) continue;
       if (a.family === 'IPv4' && isPublic4(a.address)) v4.push(a.address);
-      if (a.family === 'IPv6' && isGlobal6(a.address)) v6.push(a.address);
+      if (a.family === 'IPv6' && isGlobal6(a.address)) v6.push({ address: a.address, len: Number(String(a.cidr || '').split('/')[1]) || 64 });
     }
   }
-  return { v4: [...new Set(v4)], v6: [...new Set(v6)] };
+  return { v4: [...new Set(v4)], v6 };
+}
+
+/** Préfixe à utiliser : imposé par l'admin, sinon le plus large (/48 > /56 > /64) parmi ceux des interfaces (≥ /64 → /64). */
+function pickPrefix(scan, forced) {
+  if (forced) {
+    const [addr, l] = String(forced).split('/');
+    const p = makePrefix(addr.endsWith('::') ? addr + '1' : addr, Number(l) || 64);
+    if (p) return p;
+  }
+  const cands = scan.v6.map((a) => makePrefix(a.address, Math.min(64, Math.max(48, a.len)))).filter(Boolean);
+  cands.sort((x, y) => x.len - y.len);
+  return cands[0] || null;
+}
+
+const hasDefault6 = async () => (await sh('ip', ['-6', 'route', 'show', 'default'])).out.trim().length > 0;
+
+/** IPv6 sans route par défaut : on accepte les annonces de routeur (accept_ra=2), puis repli sur la passerelle usuelle fe80::1. */
+async function repairIpv6() {
+  v6repaired = false;
+  v6gateway = null;
+  if (!(await hasDefault6())) {
+    writeSysctl(`net.ipv6.conf.${iface}.accept_ra`, 2);
+    writeSysctl(`net.ipv6.conf.${iface}.autoconf`, 1);
+    for (let i = 0; i < 10 && !(await hasDefault6()); i++) await new Promise((r) => setTimeout(r, 1000));
+    if (!(await hasDefault6())) {
+      const r = await sh('ip', ['-6', 'route', 'add', 'default', 'via', 'fe80::1', 'dev', iface]);
+      if (!r.ok) log('warn', `IPv6 : aucune passerelle (ni annonce de routeur, ni fe80::1) : ${r.out}`);
+    }
+    v6repaired = await hasDefault6();
+    if (v6repaired) log('info', 'IPv6 : route par défaut réparée.');
+  }
+  const m = /via (\S+)/.exec((await sh('ip', ['-6', 'route', 'show', 'default'])).out);
+  v6gateway = m ? m[1] : null;
+}
+
+const probe6 = (addr) => fetchText('http://api6.ipify.org', addr, 6, 8000).then((ip) => ip === addr || inPrefix(ip, v6prefix)).catch(() => false);
+
+function stopNdppd() {
+  if (ndppd) {
+    try {
+      ndppd.kill('SIGTERM');
+    } catch {}
+    ndppd = null;
+  }
+}
+
+/** Mode « sur le lien » : ndppd répond aux sollicitations de voisinage pour TOUT le préfixe. */
+async function startNdppd() {
+  stopNdppd();
+  const conf = `proxy ${iface} {\n  router no\n  timeout 500\n  ttl 30000\n  rule ${prefixStr(v6prefix)} {\n    static\n  }\n}\n`;
+  fs.writeFileSync('/tmp/ndppd.conf', conf);
+  writeSysctl('net.ipv6.conf.all.proxy_ndp', 1);
+  writeSysctl(`net.ipv6.conf.${iface}.proxy_ndp`, 1);
+  const { spawn } = require('child_process');
+  try {
+    ndppd = spawn('ndppd', ['-c', '/tmp/ndppd.conf'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) {
+    log('warn', `ndppd : ${e.message}`);
+    return false;
+  }
+  ndppd.on('exit', (code) => {
+    if (ndppd) log('warn', `ndppd arrêté (code ${code}).`);
+    ndppd = null;
+  });
+  ndppd.stderr.on('data', (d) => log('warn', `ndppd : ${String(d).trim().slice(0, 200)}`));
+  await new Promise((r) => setTimeout(r, 1500));
+  return !!ndppd;
+}
+
+/** Chaîne pare-feu dédiée : SMTP sortant (25, 465, 587) refusé depuis les IP de la node uniquement. */
+async function applySmtpFirewall() {
+  let ok = true;
+  for (const [bin, sources] of [
+    ['iptables', net4],
+    ['ip6tables', v6prefix ? [prefixStr(v6prefix)] : []],
+  ]) {
+    await sh(bin, ['-N', 'UHQ_NODE_SMTP']);
+    await sh(bin, ['-F', 'UHQ_NODE_SMTP']);
+    for (const src of sources) {
+      const r = await sh(bin, ['-A', 'UHQ_NODE_SMTP', '-s', src, '-p', 'tcp', '-m', 'multiport', '--dports', '25,465,587', '-j', 'REJECT']);
+      if (!r.ok) ok = false;
+    }
+    if (!(await sh(bin, ['-C', 'OUTPUT', '-j', 'UHQ_NODE_SMTP'])).ok) {
+      const r = await sh(bin, ['-I', 'OUTPUT', '1', '-j', 'UHQ_NODE_SMTP']);
+      if (!r.ok) ok = false;
+    }
+  }
+  smtpFirewall = ok;
+  if (!ok) log('warn', 'Pare-feu SMTP : règles iptables / ip6tables incomplètes (le blocage applicatif du proxy reste actif).');
+}
+
+async function removeSmtpFirewall() {
+  for (const bin of ['iptables', 'ip6tables']) {
+    await sh(bin, ['-D', 'OUTPUT', '-j', 'UHQ_NODE_SMTP']);
+    await sh(bin, ['-F', 'UHQ_NODE_SMTP']);
+    await sh(bin, ['-X', 'UHQ_NODE_SMTP']);
+  }
+  smtpFirewall = false;
+}
+
+function nodeType() {
+  const v4 = !!publicIpv4 || net4.some(isPublic4);
+  const v6 = v6mode === 'routed' || v6mode === 'ndp';
+  return v4 && v6 ? 'dual-stack' : v6 ? 'ipv6-only' : v4 ? 'ipv4-only' : 'none';
+}
+
+/** Capacités envoyées au panel (inscription + chaque battement). */
+function capabilities() {
+  return {
+    node_type: nodeType(),
+    ipv4_addresses: net4.filter(isPublic4),
+    public_ipv4: publicIpv4,
+    ipv6_prefix: prefixStr(v6prefix),
+    ipv6_prefix_len: v6prefix ? v6prefix.len : null,
+    ipv6_mode: v6mode,
+    ipv6_gateway: v6gateway,
+    ipv6_repaired: v6repaired,
+    public_ipv6: publicIpv6,
+    smtp_blocked: true,
+    smtp_firewall: smtpFirewall,
+    iface,
+  };
 }
 
 // ───────────────────────────── réseau ─────────────────────────────
 
+/** Prépare tout le réseau : réappliqué à CHAQUE démarrage du conteneur (c'est la persistance : Docker relance l'agent au boot). */
 async function setupNetwork() {
   iface = defaultIface();
   const want = config || {};
-  // IPv4 supplémentaires (achetées chez l'hébergeur) : ajoutées à l'interface si absentes.
   for (const ip of want.ipv4Extra || []) {
     if (!net.isIPv4(ip)) continue;
     const r = await sh('ip', ['-4', 'addr', 'add', `${ip}/32`, 'dev', iface]);
@@ -230,56 +380,61 @@ async function setupNetwork() {
   }
   const scan = scanInterfaces();
   net4 = scan.v4;
-  if (!publicIpv4) publicIpv4 = await fetchText('http://api.ipify.org', undefined, 4).catch(() => null);
+  publicIpv4 = await fetchText('http://api.ipify.org', undefined, 4).catch(() => null);
   if (publicIpv4 && !net.isIPv4(publicIpv4)) publicIpv4 = null;
-  // Derrière un NAT (IP publique non portée par l'interface) : on sort quand même par l'adresse de l'interface.
-  if (net4.length === 0) {
+  // Derrière un NAT (IP publique non portée par l'interface) : on sort par l'adresse de l'interface.
+  if (net4.length === 0 && publicIpv4) {
     const any = Object.values(os.networkInterfaces()).flat().find((a) => a && a.family === 'IPv4' && !a.internal);
     if (any) net4 = [any.address];
   }
 
-  // IPv6 : préfixe imposé par l'admin, sinon celui de la première adresse globale.
-  const forced = want.ipv6Prefix ? prefix64(want.ipv6Prefix.replace(/\/\d+$/, '').replace(/::$/, '::1')) : null;
-  v6prefix = forced || (scan.v6[0] ? prefix64(scan.v6[0]) : null);
-  publicIpv6 = scan.v6[0] || null;
+  stopNdppd();
+  v6prefix = pickPrefix(scan, want.ipv6Prefix);
+  publicIpv6 = scan.v6[0] ? scan.v6[0].address : null;
   v6set = new Set((want.ipv6List || []).filter((a) => inPrefix(a, v6prefix)));
   v6mode = 'none';
-  if (!v6prefix || want.ipv6Enabled === false) return;
+  if (v6prefix && want.ipv6Enabled !== false) {
+    await repairIpv6();
+    writeSysctl('net.ipv6.ip_nonlocal_bind', 1);
+    const r = await sh('ip', ['-6', 'route', 'replace', 'local', prefixStr(v6prefix), 'dev', 'lo']);
+    if (!r.ok) log('warn', `route locale IPv6 : ${r.out}`);
 
-  writeSysctl('net.ipv6.ip_nonlocal_bind', 1);
-  const r = await sh('ip', ['-6', 'route', 'replace', 'local', `${v6prefix}::/64`, 'dev', 'lo']);
-  if (!r.ok) log('warn', `route locale IPv6 : ${r.out}`);
-
-  // Test de sortie avec une adresse prise AU HASARD dans le /64 : si elle répond, tout le préfixe est routé vers ce serveur.
-  const probe = randomInPrefix(v6prefix);
-  const ok = await fetchText('http://api6.ipify.org', probe, 6).then((ip) => ip === probe || inPrefix(ip, v6prefix)).catch(() => false);
-  if (ok) {
-    v6mode = 'routed';
-    log('info', `IPv6 : préfixe ${v6prefix}::/64 routé — toutes les adresses sont utilisables.`);
-    return;
-  }
-  // Préfixe « sur le lien » : l'hébergeur demande qui porte chaque adresse (NDP) → on répond pour les adresses listées.
-  writeSysctl(`net.ipv6.conf.all.proxy_ndp`, 1);
-  writeSysctl(`net.ipv6.conf.${iface}.proxy_ndp`, 1);
-  const list = [...v6set];
-  if (list.length) {
-    const batch = list.map((a) => `-6 neigh replace proxy ${a} dev ${iface}`).join('\n') + '\n';
-    const b = await sh('ip', ['-force', '-batch', '-'], batch);
-    if (!b.ok) log('warn', `NDP proxy : ${b.out.slice(0, 300)}`);
-    const test = list[Math.floor(Math.random() * list.length)];
-    const ok2 = await fetchText('http://api6.ipify.org', test, 6).then((ip) => ip === test).catch(() => false);
-    if (ok2) {
+    // 1) Préfixe routé vers ce serveur : une adresse prise AU HASARD doit sortir.
+    if (await probe6(randomInPrefix(v6prefix))) {
+      v6mode = 'routed';
+      log('info', `IPv6 : préfixe ${prefixStr(v6prefix)} routé — toutes les adresses sont utilisables.`);
+    } else if ((await startNdppd()) && (await probe6(randomInPrefix(v6prefix)))) {
+      // 2) Préfixe « sur le lien » : ndppd répond pour tout le préfixe.
       v6mode = 'ndp';
-      log('info', `IPv6 : mode NDP — ${list.length} adresses listées utilisables.`);
-      return;
+      log('info', `IPv6 : préfixe ${prefixStr(v6prefix)} sur le lien — ndppd actif, toutes les adresses sont utilisables.`);
+    } else {
+      // 3) Repli : réponses de voisinage pour les seules adresses listées.
+      stopNdppd();
+      writeSysctl('net.ipv6.conf.all.proxy_ndp', 1);
+      writeSysctl(`net.ipv6.conf.${iface}.proxy_ndp`, 1);
+      const list = [...v6set];
+      if (list.length) {
+        await sh('ip', ['-force', '-batch', '-'], list.map((a) => `-6 neigh replace proxy ${a} dev ${iface}`).join('\n') + '\n');
+        if (await probe6(list[Math.floor(Math.random() * list.length)])) {
+          v6mode = 'ndp';
+          v6set.listedOnly = true;
+          log('info', `IPv6 : mode NDP limité aux ${list.length} adresses listées (ndppd indisponible).`);
+        }
+      }
+      if (v6mode === 'none') {
+        v6mode = 'failed';
+        log('warn', `IPv6 : aucune sortie possible avec le préfixe ${prefixStr(v6prefix)} (vérifiez qu'il est bien attribué et routé vers ce serveur).`);
+      }
     }
   }
-  v6mode = 'failed';
-  log('warn', `IPv6 : aucune sortie possible avec les adresses du préfixe ${v6prefix}::/64 (vérifiez qu'il est bien attribué à ce serveur).`);
+  await applySmtpFirewall();
+  log('info', `Réseau : ${nodeType()} — ${net4.length} IPv4, IPv6 ${v6mode}${v6prefix ? ` (${prefixStr(v6prefix)})` : ''}.`);
 }
 
 async function teardownNetwork() {
-  if (v6prefix) await sh('ip', ['-6', 'route', 'del', 'local', `${v6prefix}::/64`, 'dev', 'lo']);
+  stopNdppd();
+  await removeSmtpFirewall();
+  if (v6prefix) await sh('ip', ['-6', 'route', 'del', 'local', prefixStr(v6prefix), 'dev', 'lo']);
   for (const a of v6set) await sh('ip', ['-6', 'neigh', 'del', 'proxy', a, 'dev', iface || defaultIface()]);
   for (const ip of (config && config.ipv4Extra) || []) await sh('ip', ['-4', 'addr', 'del', `${ip}/32`, 'dev', iface || defaultIface()]);
 }
@@ -291,12 +446,20 @@ const allowed = () => new Set((config && config.allowIps) || []);
 /** Choisit l'adresse de sortie d'après l'identifiant : base, base-v4, base-v6, base-ip-<ip> (IPv6 : ":" remplacés par "_"). */
 function egressFor(username) {
   const base = config.user;
-  if (username === base || username === `${base}-v4`) {
+  // Tout le préfixe est utilisable en mode routé et avec ndppd ; seulement les adresses listées en repli NDP.
+  const whole = v6mode === 'routed' || (v6mode === 'ndp' && !v6set.listedOnly);
+  const v6ok = (ip) => (whole ? inPrefix(ip, v6prefix) : v6mode === 'ndp' && v6set.has(ip));
+  if (username === base) {
+    // Identifiant de base : IPv4 au hasard (node IPv6 seule : IPv6 au hasard).
+    if (net4.length) return { ip: net4[Math.floor(Math.random() * net4.length)], family: 4 };
+    username = `${base}-v6`;
+  }
+  if (username === `${base}-v4`) {
     if (!net4.length) return null;
     return { ip: net4[Math.floor(Math.random() * net4.length)], family: 4 };
   }
   if (username === `${base}-v6`) {
-    if (v6mode === 'routed') return { ip: randomInPrefix(v6prefix), family: 6 };
+    if (whole) return { ip: randomInPrefix(v6prefix), family: 6 };
     if (v6mode === 'ndp' && v6set.size) {
       const l = [...v6set];
       return { ip: l[Math.floor(Math.random() * l.length)], family: 6 };
@@ -307,10 +470,7 @@ function egressFor(username) {
   if (!username.startsWith(pre)) return null;
   const ip = username.slice(pre.length).replace(/_/g, ':');
   if (net.isIPv4(ip)) return net4.includes(ip) ? { ip, family: 4 } : null;
-  if (net.isIPv6(ip)) {
-    if (v6mode === 'routed' && inPrefix(ip, v6prefix)) return { ip, family: 6 };
-    if (v6mode === 'ndp' && v6set.has(ip)) return { ip, family: 6 };
-  }
+  if (net.isIPv6(ip) && v6ok(ip)) return { ip, family: 6 };
   return null;
 }
 
@@ -422,6 +582,11 @@ function handle(sock) {
         const i = target.lastIndexOf(':');
         const host = target.slice(0, i).replace(/^\[|\]$/g, '');
         const port = Number(target.slice(i + 1)) || 443;
+        // SMTP sortant interdit (anti-spam) : premier niveau, avant même le pare-feu de l'hôte.
+        if (SMTP_PORTS.has(port)) {
+          counters.smtp += 1;
+          return deny(sock, 403, 'Forbidden');
+        }
         const up = await dial(host, port, egress);
         sock.write('HTTP/1.1 200 Connection established\r\n\r\n');
         if (rest.length) up.write(rest);
@@ -431,6 +596,10 @@ function handle(sock) {
       }
       const u = new URL(target);
       if (u.protocol !== 'http:') return deny(sock, 400, 'Bad Request');
+      if (SMTP_PORTS.has(Number(u.port) || 80)) {
+        counters.smtp += 1;
+        return deny(sock, 403, 'Forbidden');
+      }
       const up = await dial(u.hostname.replace(/^\[|\]$/g, ''), Number(u.port) || 80, egress);
       const kept = headers.filter((h) => !/^(proxy-authorization|proxy-connection|connection|keep-alive):/i.test(h));
       up.write(`${method} ${u.pathname}${u.search} ${version || 'HTTP/1.1'}\r\n${kept.join('\r\n')}\r\nConnection: close\r\n\r\n`);
@@ -607,8 +776,9 @@ async function enroll() {
     token: e.token,
     hostname: os.hostname(),
     ipv4: scan.v4,
-    ipv6: scan.v6,
+    ipv6: scan.v6.map((a) => a.address),
     version: AGENT_VERSION,
+    capabilities: capabilities(),
   });
   if (!r || !r.nodeId || !r.secret) throw new Error('réponse d\'inscription invalide');
   state = { base: e.base, nodeId: r.nodeId, secret: r.secret };
@@ -640,10 +810,12 @@ async function flush() {
         rx: counters.rx,
         tx: counters.tx,
         refused: counters.refused,
+        smtp: counters.smtp,
         errors: counters.errors,
         proxy: !!server,
       },
-      net: { ipv4: net4, publicIpv4, publicIpv6, v6prefix, v6mode, v6listed: v6set.size, iface },
+      net: { ipv4: net4, publicIpv4, publicIpv6, v6prefix: prefixStr(v6prefix), v6mode, v6listed: v6set.size, iface },
+      capabilities: capabilities(),
       host: { hostname: os.hostname(), os: osName(), kernel: os.release(), arch: os.arch() },
       results: results.splice(0),
       logs: newLogs.slice(-50),
@@ -664,6 +836,8 @@ async function flush() {
 
 async function main() {
   log('info', `UHQ Node Agent ${AGENT_VERSION} — démarrage.`);
+  // Réseau préparé AVANT l'inscription : les capacités détectées (type, IPv4, préfixe IPv6, mode) partent dès la poignée de main.
+  await setupNetwork().catch((e) => log('error', `Réseau : ${e.message}`));
   while (!state) {
     try {
       await enroll();
@@ -675,7 +849,6 @@ async function main() {
       } else await new Promise((r) => setTimeout(r, 10000));
     }
   }
-  await setupNetwork().catch((e) => log('error', `Réseau : ${e.message}`));
   let fails = 0;
   for (;;) {
     try {

@@ -51,6 +51,7 @@ export interface NodeStats {
   tx: number;
   refused: number;
   errors: number;
+  smtp?: number;
   proxy: boolean;
 }
 
@@ -62,6 +63,18 @@ export interface NodeNet {
   v6mode: 'routed' | 'ndp' | 'failed' | 'none';
   v6listed: number;
   iface: string | null;
+}
+
+/** Capacités détectées par l'agent (envoyées à l'inscription et à chaque battement). */
+export interface NodeCaps {
+  node_type: 'dual-stack' | 'ipv4-only' | 'ipv6-only' | 'none';
+  ipv4_addresses: string[];
+  ipv6_prefix: string | null;
+  ipv6_mode: 'routed' | 'ndp' | 'failed' | 'none';
+  ipv6_gateway: string | null;
+  ipv6_repaired: boolean;
+  smtp_blocked: boolean;
+  smtp_firewall: boolean;
 }
 
 export interface NodeRec {
@@ -97,6 +110,7 @@ export interface NodeRec {
   net: NodeNet | null;
   hostInfo: { hostname?: string; os?: string | null; kernel?: string; arch?: string } | null;
   country: string | null;
+  caps?: NodeCaps | null;
   history: { t: number; cpu: number | null; mem: number | null; conns: number; rx: number; tx: number }[];
   logs: { at: number; level: string; msg: string }[];
   commands: { id: string; action: string; at: number }[];

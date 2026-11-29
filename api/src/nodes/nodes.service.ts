@@ -4,7 +4,7 @@ import * as fs from 'fs';
 import * as net from 'net';
 import * as path from 'path';
 import { PanelService, SyncLine } from './panel.service';
-import { DEFAULT_SETTINGS, NodeNet, NodeRec, NodesSettings, NodeStats, StoreService } from './store.service';
+import { DEFAULT_SETTINGS, NodeCaps, NodeNet, NodeRec, NodesSettings, NodeStats, StoreService } from './store.service';
 
 export const AGENT_FILES = ['agent.js', 'Dockerfile', 'update.sh', 'uninstall.sh'] as const;
 const INSTALL_TTL_MS = 2 * 3600_000;
@@ -36,20 +36,39 @@ function v6groups(addr: string): number[] | null {
   return g.length === 8 && g.every((x) => Number.isInteger(x) && x >= 0 && x <= 0xffff) ? g : null;
 }
 
-/** Préfixe /64 normalisé (« 2a01:4f8:1:2 ») d'une saisie « 2a01:4f8:1:2::/64 » ou d'une adresse. */
+const toBig = (g: number[]) => g.reduce((acc, x) => (acc << 16n) | BigInt(x), 0n);
+const fromBig = (b: bigint) => {
+  const g: string[] = [];
+  for (let i = 7; i >= 0; i--) g.push(Number((b >> BigInt(i * 16)) & 0xffffn).toString(16));
+  return g.join(':');
+};
+const compress = (addr: string) => addr.replace(/(^|:)0(:0)+(:|$)/, '::').replace(/:{3,}/, '::');
+
+/**
+ * Préfixe IPv6 normalisé « 2a01:4f8:1:2::/64 » (longueur /48 à /64 ; /64 si absente) d'une saisie, d'une adresse ou de
+ * l'ancien format « 2a01:4f8:1:2 » (4 groupes = /64).
+ */
 export function normalizePrefix(input: string): string | null {
-  const raw = String(input ?? '').trim().replace(/\/\d+$/, '');
+  const raw = String(input ?? '').trim();
   if (!raw) return null;
-  const g = v6groups(raw.endsWith('::') ? raw + '1' : raw);
-  return g ? g.slice(0, 4).map((x) => x.toString(16)).join(':') : null;
+  const [addrPart, lenPart] = raw.split('/');
+  let addr = addrPart;
+  if (!addr.includes('::') && addr.split(':').length === 4) addr += '::';
+  const g = v6groups(addr.endsWith('::') ? addr + '1' : addr);
+  const len = lenPart ? Number(lenPart) : 64;
+  if (!g || !Number.isInteger(len) || len < 48 || len > 64) return null;
+  if ((g[0] & 0xe000) !== 0x2000) return null; // IPv6 publique (2000::/3) uniquement
+  const host = 128n - BigInt(len);
+  return `${compress(fromBig((toBig(g) >> host) << host))}/${len}`;
 }
 
 function randomInPrefix(prefix: string): string {
-  const g = prefix.split(':').map((x) => parseInt(x, 16));
-  const r = randomBytes(8);
-  for (let i = 0; i < 4; i++) g.push(r.readUInt16BE(i * 2));
-  if (g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] <= 1) g[7] = 2 + (r[0] % 200);
-  return g.map((x) => x.toString(16)).join(':');
+  const [addr, l] = prefix.split('/');
+  const host = 128n - BigInt(Number(l) || 64);
+  const base = (toBig(v6groups(addr.endsWith('::') ? addr + '1' : addr)!) >> host) << host;
+  let r = BigInt('0x' + randomBytes(16).toString('hex')) & ((1n << host) - 1n);
+  if (r < 2n) r += 2n;
+  return fromBig(base | r);
 }
 
 const isPublic4 = (ip: string) => {
@@ -183,6 +202,7 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
       net: n.net,
       hostInfo: n.hostInfo,
       country: n.country,
+      caps: n.caps ?? null,
       ipCount: { v4: lines.filter((l) => net.isIPv4(l.egress) && !l.rotate).length, v6: lines.filter((l) => net.isIPv6(l.egress) && !l.rotate).length },
       sync: n.sync ? { at: n.sync.at, ok: n.sync.ok, total: n.sync.total, message: n.sync.message } : null,
       results: n.results.slice(-10),
@@ -290,8 +310,8 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
     }
     if (input.ipv6Prefix !== undefined) {
       const raw = String(input.ipv6Prefix ?? '').trim();
-      if (raw && !normalizePrefix(raw)) throw new BadRequestException('Préfixe IPv6 invalide (ex. 2a01:4f8:1:2::/64)');
-      n.ipv6Prefix = raw ? `${normalizePrefix(raw)}::/64` : '';
+      if (raw && !normalizePrefix(raw)) throw new BadRequestException('Préfixe IPv6 invalide (ex. 2a01:4f8:1:2::/64, de /48 à /64)');
+      n.ipv6Prefix = raw ? normalizePrefix(raw)! : '';
     }
     if (input.ipv6Count !== undefined) n.ipv6Count = Math.min(5000, Math.max(0, Math.round(Number(input.ipv6Count) || 0)));
     if (input.ipv6Enabled !== undefined) n.ipv6Enabled = !!input.ipv6Enabled;
@@ -401,10 +421,11 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
 
   /** Lignes de la node pour le pool du panel : une par IPv4, une par IPv6 listée, + lignes rotatives. */
   lines(n: NodeRec): (SyncLine & { username: string; rotate?: boolean })[] {
-    const host = n.host || n.net?.publicIpv4;
+    const host = n.host || n.net?.publicIpv4 || n.net?.publicIpv6;
     if (!host || !n.net) return [];
+    const hostUrl = net.isIPv6(host) ? `[${host}]` : host;
     const make = (username: string, egress: string, rotate = false) => ({
-      url: `http://${encodeURIComponent(username)}:${encodeURIComponent(n.pass)}@${host}:${n.port}`,
+      url: `http://${encodeURIComponent(username)}:${encodeURIComponent(n.pass)}@${hostUrl}:${n.port}`,
       host,
       port: n.port,
       egress,
@@ -413,7 +434,8 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
       rotate,
     });
     const out: (SyncLine & { username: string; rotate?: boolean })[] = [];
-    const v4 = [...new Set([...(n.net.ipv4 ?? []), ...n.ipv4Extra])];
+    // Node IPv6 seule : aucune ligne IPv4 (l'adresse de l'interface n'est pas une sortie publique).
+    const v4 = n.caps?.node_type === 'ipv6-only' ? [] : [...new Set([...(n.net.ipv4 ?? []), ...n.ipv4Extra])];
     for (const ip of v4) out.push(make(`${n.user}-ip-${ip}`, isPublic4(ip) ? ip : n.net.publicIpv4 || ip));
     const v6ok = n.ipv6Enabled && (n.net.v6mode === 'routed' || n.net.v6mode === 'ndp');
     if (v6ok) for (const ip of n.ipv6List) out.push(make(`${n.user}-ip-${ip.replace(/:/g, '_')}`, ip));
@@ -516,6 +538,7 @@ echo "   Pensez à ouvrir le port TCP $PORT dans le pare-feu de votre hébergeur
     n.lastSeen = Date.now();
     n.version = String(info?.version ?? '').slice(0, 20) || null;
     n.hostInfo = { hostname: String(info?.hostname ?? '').slice(0, 100) };
+    n.caps = this.parseCaps(info?.capabilities);
     n.configVersion += 1;
     n.commands = [];
     this.store.persist();
@@ -538,7 +561,7 @@ echo "   Pensez à ouvrir le port TCP $PORT dans le pare-feu de votre hébergeur
       ipv6Enabled: n.ipv6Enabled,
       ipv6Prefix: n.ipv6Prefix,
       ipv6List: n.ipv6List,
-      v6FallbackV4: s.v6FallbackV4,
+      v6FallbackV4: s.v6FallbackV4 && n.caps?.node_type !== 'ipv6-only',
     };
   }
 
@@ -560,6 +583,7 @@ echo "   Pensez à ouvrir le port TCP $PORT dans le pare-feu de votre hébergeur
       rx: num(st.rx),
       tx: num(st.tx),
       refused: num(st.refused),
+      smtp: num(st.smtp),
       errors: num(st.errors),
       proxy: !!st.proxy,
     };
@@ -578,6 +602,7 @@ echo "   Pensez à ouvrir le port TCP $PORT dans le pare-feu de votre hébergeur
       v6listed: num(nt.v6listed),
       iface: nt.iface ? String(nt.iface).slice(0, 30) : null,
     };
+    n.caps = this.parseCaps(body?.capabilities) ?? n.caps ?? null;
     const h = body?.host ?? {};
     n.hostInfo = { hostname: String(h.hostname ?? '').slice(0, 100), os: h.os ? String(h.os).slice(0, 100) : null, kernel: String(h.kernel ?? '').slice(0, 60), arch: String(h.arch ?? '').slice(0, 20) };
     if (prevPrefix !== n.net.v6prefix || prevMode !== n.net.v6mode) this.ensureV6List(n);
@@ -622,6 +647,23 @@ echo "   Pensez à ouvrir le port TCP $PORT dans le pare-feu de votre hébergeur
     if (!wasOnline) this.logger.log(`Node « ${n.name} » en ligne.`);
     void this.syncNode(n);
     return { config: agentVer !== n.configVersion ? this.agentConfig(n) : null, commands };
+  }
+
+  /** Capacités annoncées par l'agent (poignée de main + battements), assainies. */
+  parseCaps(c: any): NodeCaps | null {
+    if (!c || typeof c !== 'object') return null;
+    const types = ['dual-stack', 'ipv4-only', 'ipv6-only', 'none'];
+    const modes = ['routed', 'ndp', 'failed', 'none'];
+    return {
+      node_type: types.includes(c.node_type) ? c.node_type : 'none',
+      ipv4_addresses: Array.isArray(c.ipv4_addresses) ? c.ipv4_addresses.filter((x: unknown) => isPublic4(String(x))).slice(0, 1024).map(String) : [],
+      ipv6_prefix: normalizePrefix(String(c.ipv6_prefix ?? '')),
+      ipv6_mode: modes.includes(c.ipv6_mode) ? c.ipv6_mode : 'none',
+      ipv6_gateway: c.ipv6_gateway && net.isIPv6(String(c.ipv6_gateway).split('%')[0]) ? String(c.ipv6_gateway).slice(0, 60) : null,
+      ipv6_repaired: !!c.ipv6_repaired,
+      smtp_blocked: !!c.smtp_blocked,
+      smtp_firewall: !!c.smtp_firewall,
+    };
   }
 
   // ───────────────────────────── supervision ─────────────────────────────

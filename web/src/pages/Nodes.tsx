@@ -34,10 +34,11 @@ export interface NodeView {
   host: string; effectiveHost: string | null; port: number; user: string; pass: string; enabled: boolean;
   ipv4Extra: string[]; ipv6Enabled: boolean; ipv6Prefix: string; ipv6Count: number; rotationLines: boolean;
   category: string | null; color: string; lastSeen: number | null; version: string | null; latestVersion: string; updateAvailable: boolean;
-  stats: { cpu: number | null; cpus: number; load: number[]; mem: { total: number; used: number } | null; disk: { total: number; used: number } | null; uptime: number; conns: number; total: number; rx: number; tx: number; refused: number; errors: number; proxy: boolean } | null;
+  stats: { cpu: number | null; cpus: number; load: number[]; mem: { total: number; used: number } | null; disk: { total: number; used: number } | null; uptime: number; conns: number; total: number; rx: number; tx: number; refused: number; errors: number; smtp?: number; proxy: boolean } | null;
   net: { ipv4: string[]; publicIpv4: string | null; publicIpv6: string | null; v6prefix: string | null; v6mode: 'routed' | 'ndp' | 'failed' | 'none'; v6listed: number; iface: string | null } | null;
   hostInfo: { hostname?: string; os?: string | null; kernel?: string; arch?: string } | null;
   country: string | null; ipCount: { v4: number; v6: number };
+  caps: { node_type: 'dual-stack' | 'ipv4-only' | 'ipv6-only' | 'none'; ipv4_addresses: string[]; ipv6_prefix: string | null; ipv6_mode: string; ipv6_gateway: string | null; ipv6_repaired: boolean; smtp_blocked: boolean; smtp_firewall: boolean } | null;
   sync: { at: number; ok: boolean; total: number; message: string } | null;
   results: { id: string; action: string; ok: boolean; message: string; at: number }[];
   pendingCommands: string[];
@@ -223,9 +224,11 @@ function NodeCard({ n, onChanged, onDetail, onInstall }: { n: NodeView; onChange
           <Badge tone={STATUS_TONE[n.status]}>{t(`status.${n.status}`)}</Badge>
           {on && !n.enabled && <Badge tone="warn">{t('proxyOff')}</Badge>}
           {n.updateAvailable && <Badge tone="info" icon="upload">{t('updateAvail', { v: n.latestVersion })}</Badge>}
+          {n.caps && n.caps.node_type !== 'none' && <Badge tone="primary">{t(`type.${n.caps.node_type}`)}</Badge>}
         </div>
       </header>
 
+      {n.status !== 'pending' && n.caps?.ipv6_mode === 'failed' && n.ipv6Enabled && <Notice tone="warn">{t('v6failedHint', { p: n.caps.ipv6_prefix ?? '' })}</Notice>}
       {n.status === 'pending' ? (
         <div className="stack-sm">
           <p className="text-sm text-muted">{n.installPending ? t('installWaiting') : t('installExpires', { time: '—' })}</p>
@@ -239,6 +242,8 @@ function NodeCard({ n, onChanged, onDetail, onInstall }: { n: NodeView; onChange
             <Bar label={t('disk')} value={pct(s?.disk)} sub={s?.disk ? fmtBytes(s.disk.total) : undefined} />
           </div>
           <dl className="kv">
+            {n.caps?.ipv6_prefix && <><dt>{t('prefix')}</dt><dd className="mono">{n.caps.ipv6_prefix} {n.caps.ipv6_repaired && <Badge tone="info">{t('v6repaired')}</Badge>}</dd></>}
+            <dt>{t('smtp')}</dt><dd>{n.caps?.smtp_blocked ? <Badge tone="good" icon="shield">{t(n.caps.smtp_firewall ? 'smtpBoth' : 'smtpApp')}</Badge> : '—'}</dd>
             <dt>{t('ipv4')} / {t('ipv6')}</dt><dd>{n.ipCount.v4} / {n.ipCount.v6.toLocaleString()} <span className="text-muted text-xs">· {t(`v6.${n.net?.v6mode ?? 'none'}`)}</span></dd>
             <dt>{t('conns')}</dt><dd>{s?.conns ?? 0} <span className="text-muted text-xs">({(s?.total ?? 0).toLocaleString()})</span></dd>
             <dt>{t('traffic')}</dt><dd>↓ {fmtBytes(s?.rx ?? 0)} · ↑ {fmtBytes(s?.tx ?? 0)}</dd>
@@ -386,7 +391,10 @@ function OverviewTab({ n }: { n: NodeView }) {
           <dt>{t('iface')}</dt><dd>{n.net?.iface ?? '—'}</dd>
           <dt>{t('publicIpv4')}</dt><dd className="mono">{n.net?.publicIpv4 ?? '—'}</dd>
           <dt>{t('publicIpv6')}</dt><dd className="mono">{n.net?.publicIpv6 ?? '—'}</dd>
-          <dt>{t('prefix')}</dt><dd className="mono">{n.net?.v6prefix ? `${n.net.v6prefix}::/64` : '—'} <span className="text-muted text-xs">{t(`v6.${n.net?.v6mode ?? 'none'}`)}</span></dd>
+          <dt>{t('prefix')}</dt><dd className="mono">{n.net?.v6prefix ?? '—'} <span className="text-muted text-xs">{t(`v6.${n.net?.v6mode ?? 'none'}`)}</span></dd>
+          <dt>{t('nodeType')}</dt><dd>{n.caps ? t(`type.${n.caps.node_type}`) : '—'}</dd>
+          <dt>{t('gateway')}</dt><dd className="mono">{n.caps?.ipv6_gateway ?? '—'}</dd>
+          <dt>{t('smtp')}</dt><dd>{n.caps?.smtp_blocked ? t(n.caps.smtp_firewall ? 'smtpBoth' : 'smtpApp') : '—'} <span className="text-muted text-xs">({n.stats?.smtp ?? 0})</span></dd>
           <dt>{t('refused')} / {t('errors')}</dt><dd>{s?.refused ?? 0} / {s?.errors ?? 0}</dd>
         </dl>
       </Card>
@@ -464,7 +472,7 @@ function ConfigTab({ n, onChanged }: { n: NodeView; onChanged: () => void }) {
       </div>
       <Switch checked={f.ipv6Enabled} onChange={(v) => setF({ ...f, ipv6Enabled: v })} label={t('ipv6Enabled')} />
       <Switch checked={f.rotationLines} onChange={(v) => setF({ ...f, rotationLines: v })} label={`${t('rotation')} — ${t('rotationHint')}`} />
-      <Field label={t('ipv6Prefix')} hint={t('ipv6PrefixHint')}><input className="input mono" value={f.ipv6Prefix} placeholder={n.net?.v6prefix ? `${n.net.v6prefix}::/64` : '2a01:4f8:1:2::/64'} onChange={(e) => setF({ ...f, ipv6Prefix: e.target.value })} /></Field>
+      <Field label={t('ipv6Prefix')} hint={t('ipv6PrefixHint')}><input className="input mono" value={f.ipv6Prefix} placeholder={n.net?.v6prefix ?? '2a01:4f8:1:2::/64'} onChange={(e) => setF({ ...f, ipv6Prefix: e.target.value })} /></Field>
       <Field label={t('ipv4Extra')} hint={t('ipv4ExtraHint')}><textarea className="input mono" rows={4} value={f.ipv4Extra} onChange={(e) => setF({ ...f, ipv4Extra: e.target.value })} /></Field>
       <div className="row gap-2" style={{ flexWrap: 'wrap' }}>
         <button className="btn btn-primary" onClick={save} disabled={busy}>{t('save')}</button>

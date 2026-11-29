@@ -1,23 +1,51 @@
 {
   "name": "Nodes",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Transformez vos serveurs IPv4 / IPv6 en proxies : installation en une commande (Docker), toutes les IP du /64 IPv6 et les IPv4 supplémentaires, supervision (CPU, RAM, disque, connexions, trafic), redémarrage, arrêt et mise à jour à distance, catégorie dédiée dans le pool.",
   "icon": "Server",
-  "author": { "name": "Bloume SAS", "email": "contact@bloume.fr", "url": "https://bloume.fr" },
+  "author": {
+    "name": "Bloume SAS",
+    "email": "contact@bloume.fr",
+    "url": "https://bloume.fr"
+  },
   "homepage": "https://uhq-panel-os-docs.bloume.fr/addons/official/nodes",
   "license": "MIT",
   "repository": "https://github.com/BloumeSAS/UHQ-Addon-Nodes",
   "translations": {
-    "fr": { "addon.nodes.nav": "Nodes", "addon.nodes.widget": "Nodes" },
-    "en": { "addon.nodes.nav": "Nodes", "addon.nodes.widget": "Nodes" }
+    "fr": {
+      "addon.nodes.nav": "Nodes",
+      "addon.nodes.widget": "Nodes"
+    },
+    "en": {
+      "addon.nodes.nav": "Nodes",
+      "addon.nodes.widget": "Nodes"
+    }
   },
   "pages": [
-    { "path": "/", "label": "addon.nodes.nav", "icon": "Server", "showInNavbar": true, "adminOnly": true }
+    {
+      "path": "/",
+      "label": "addon.nodes.nav",
+      "icon": "Server",
+      "showInNavbar": true,
+      "adminOnly": true
+    }
   ],
   "slots": [],
   "widgets": [
-    { "zone": "/", "path": "/widget", "height": 44, "label": "addon.nodes.widget" }
+    {
+      "zone": "/",
+      "path": "/widget",
+      "height": 44,
+      "label": "addon.nodes.widget"
+    }
   ],
-  "auth": { "passJwt": true, "passUserInfo": true },
-  "backup": { "exportEndpoint": "/api/backup/export", "importEndpoint": "/api/backup/import", "authHeader": "X-Panel-Key" }
+  "auth": {
+    "passJwt": true,
+    "passUserInfo": true
+  },
+  "backup": {
+    "exportEndpoint": "/api/backup/export",
+    "importEndpoint": "/api/backup/import",
+    "authHeader": "X-Panel-Key"
+  }
 }
