@@ -38,7 +38,7 @@ export interface NodeView {
   net: { ipv4: string[]; publicIpv4: string | null; publicIpv6: string | null; v6prefix: string | null; v6mode: 'routed' | 'ndp' | 'failed' | 'none'; v6listed: number; iface: string | null } | null;
   hostInfo: { hostname?: string; os?: string | null; kernel?: string; arch?: string } | null;
   country: string | null; ipCount: { v4: number; v6: number };
-  caps: { node_type: 'dual-stack' | 'ipv4-only' | 'ipv6-only' | 'none'; ipv4_addresses: string[]; ipv6_prefix: string | null; ipv6_mode: string; ipv6_gateway: string | null; ipv6_repaired: boolean; smtp_blocked: boolean; smtp_firewall: boolean } | null;
+  caps: { node_type: 'dual-stack' | 'ipv4-only' | 'ipv6-only' | 'none'; ipv4_addresses: string[]; ipv6_prefix: string | null; ipv6_mode: string; ipv6_gateway: string | null; ipv6_repaired: boolean; ipv6_reason?: string; smtp_blocked: boolean; smtp_firewall: boolean } | null;
   sync: { at: number; ok: boolean; total: number; message: string } | null;
   results: { id: string; action: string; ok: boolean; message: string; at: number }[];
   pendingCommands: string[];
@@ -266,7 +266,7 @@ function NodeCard({ n, onChanged, onDetail, onInstall }: { n: NodeView; onChange
         </div>
       </header>
 
-      {n.status !== 'pending' && n.caps?.ipv6_mode === 'failed' && n.ipv6Enabled && <Notice tone="warn">{t('v6failedHint', { p: n.caps.ipv6_prefix ?? '' })}</Notice>}
+      {n.status !== 'pending' && n.caps?.ipv6_mode === 'failed' && n.ipv6Enabled && <Notice tone="warn">{t(n.caps.ipv6_reason === 'filtered' ? 'v6filteredHint' : n.caps.ipv6_reason === 'no_ipv6' ? 'v6noneHint' : 'v6failedHint', { p: n.caps.ipv6_prefix ?? '' })}</Notice>}
       {n.status === 'pending' ? (
         <div className="stack-sm">
           <p className="text-sm text-muted">{n.installPending ? t('installWaiting') : t('installExpires', { time: '—' })}</p>

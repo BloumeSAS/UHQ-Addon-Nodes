@@ -8,7 +8,7 @@
  *  - Sert un proxy HTTP (CONNECT + requêtes absolues) authentifié, limité aux IP du panel, qui SORT par l'IP demandée.
  * Aucune dépendance npm : Node.js seul.
  */
-const AGENT_VERSION = '1.3.1';
+const AGENT_VERSION = '1.4.0';
 
 const fs = require('fs');
 const os = require('os');
@@ -42,6 +42,8 @@ function sh(cmd, args, input) {
       resolve({ ok: !err, out: `${stdout || ''}${stderr || ''}`.trim() }),
     );
     if (input != null) {
+      // La commande peut se terminer avant d'avoir tout lu (erreur) : sans ce gestionnaire, EPIPE devenait une exception.
+      p.stdin.on('error', () => {});
       p.stdin.end(input);
     }
   });
@@ -283,7 +285,7 @@ async function probe6(addr) {
   let why = '';
   for (const url of ['http://api6.ipify.org', 'http://ipv6.icanhazip.com']) {
     try {
-      const ip = (await fetchText(url, addr, 6, 8000)).trim();
+      const ip = (await fetchText(url, addr, 6, 5000)).trim();
       if (ip === addr || inPrefix(ip, v6prefix)) return { ok: true, why: '' };
       why = `sortie vue comme ${ip}`;
     } catch (e) {
@@ -294,10 +296,63 @@ async function probe6(addr) {
 }
 
 let v6assigned = false;
+let v6reason = ''; // filtered (seule l'adresse principale sort) | no_ipv6 (rien ne sort) | ''
+const ASSIGNED_FILE = `${DATA}/assigned6.json`;
 /** Retire les adresses posées sur l'interface par le repli « adresses posées ». */
 async function removeAssigned(list) {
   if (list.length) await sh('ip', ['-6', '-force', '-batch', '-'], list.map((a) => `addr del ${a}/128 dev ${iface || defaultIface()}`).join('\n') + '\n');
   v6assigned = false;
+  try {
+    fs.unlinkSync(ASSIGNED_FILE);
+  } catch {}
+}
+/** Au démarrage : retire les adresses posées par un agent précédent arrêté sans nettoyage (liste mémorisée sur disque). */
+async function cleanLeftovers() {
+  const prev = readJson(ASSIGNED_FILE);
+  if (Array.isArray(prev) && prev.length) await removeAssigned(prev.filter((a) => net.isIPv6(String(a))));
+}
+
+/** Essaie un préfixe : routé, puis ndppd, puis adresses posées sur l'interface. true = une méthode fonctionne (v6mode est réglé). */
+async function tryPrefix(p) {
+  const r = await sh('ip', ['-6', 'route', 'replace', 'local', prefixStr(p), 'dev', 'lo']);
+  if (!r.ok) log('warn', `route locale IPv6 : ${r.out}`);
+  const p1 = await probe6(randomInPrefix(p));
+  if (p1.ok) {
+    v6mode = 'routed';
+    log('info', `IPv6 : préfixe ${prefixStr(p)} routé — toutes les adresses sont utilisables.`);
+    return true;
+  }
+  log('info', `IPv6 : ${prefixStr(p)} non routé (${p1.why}) — essai en mode « sur le lien » avec ndppd.`);
+  const nd = await startNdppd();
+  const p2 = nd ? await probe6(randomInPrefix(p)) : { ok: false, why: 'ndppd ne démarre pas' };
+  if (p2.ok) {
+    v6mode = 'ndp';
+    log('info', `IPv6 : préfixe ${prefixStr(p)} sur le lien — ndppd actif, toutes les adresses sont utilisables.`);
+    return true;
+  }
+  stopNdppd();
+  // Repli : adresses posées sur l'interface (/128, sans détection de doublon) ; le noyau répond lui-même aux demandes de voisinage.
+  // Sans liste encore reçue pour ce préfixe, 4 adresses d'essai (la liste du panel suivra une fois le préfixe connu).
+  const list = v6set.size ? [...v6set] : Array.from({ length: 4 }, () => randomInPrefix(p));
+  log('info', `IPv6 : ndppd sans effet (${p2.why}) — essai avec ${list.length} adresses posées sur ${iface}.`);
+  try {
+    writeJson(ASSIGNED_FILE, list);
+  } catch {}
+  const b = await sh('ip', ['-6', '-force', '-batch', '-'], list.map((a) => `addr replace ${a}/128 dev ${iface} nodad`).join('\n') + '\n');
+  if (!b.ok) log('warn', `IPv6 : ajout des adresses sur ${iface} : ${b.out.slice(0, 300)}`);
+  await new Promise((res) => setTimeout(res, 1500));
+  const p3 = await probe6(list[Math.floor(Math.random() * list.length)]);
+  if (p3.ok) {
+    v6mode = 'ndp';
+    v6set = new Set(list);
+    v6set.listedOnly = true;
+    v6assigned = true;
+    log('info', `IPv6 : ${list.length} adresses posées sur ${iface} — elles sont utilisables (le reste du préfixe ne l'est pas).`);
+    return true;
+  }
+  log('warn', `IPv6 : ${prefixStr(p)} — même posées sur l'interface, les adresses ne sortent pas (${p3.why}).`);
+  await removeAssigned(list);
+  return false;
 }
 
 /** Diagnostic réseau détaillé (bouton du panel) : état du système, puis chaque méthode de sortie IPv6 testée et sa raison. */
@@ -406,6 +461,7 @@ function capabilities() {
     ipv6_mode: v6mode,
     ipv6_gateway: v6gateway,
     ipv6_repaired: v6repaired,
+    ipv6_reason: v6reason,
     public_ipv6: publicIpv6,
     smtp_blocked: true,
     smtp_firewall: smtpFirewall,
@@ -436,59 +492,46 @@ async function setupNetwork() {
 
   stopNdppd();
   if (v6assigned) await removeAssigned([...v6set]);
-  v6prefix = pickPrefix(scan, want.ipv6Prefix);
-  publicIpv6 = scan.v6[0] ? scan.v6[0].address : null;
-  v6set = new Set((want.ipv6List || []).filter((a) => inPrefix(a, v6prefix)));
+  await cleanLeftovers(); // adresses /128 laissées par un démarrage précédent interrompu (conteneur arrêté sans nettoyage)
+  const scan6 = scanInterfaces().v6;
+  // Adresse principale = une adresse réellement configurée (pas une /128 posée par l'agent).
+  const main = scan6.find((a) => a.len < 128) || scan6[0] || null;
+  publicIpv6 = main ? main.address : null;
   v6mode = 'none';
+  v6reason = '';
+  const forced = want.ipv6Prefix ? pickPrefix({ v6: [] }, want.ipv6Prefix) : null;
+  const widest = forced || pickPrefix({ v6: scan6 }, null);
+  v6prefix = widest;
+  v6set = new Set((want.ipv6List || []).filter((a) => inPrefix(a, v6prefix)));
   if (v6prefix && want.ipv6Enabled !== false) {
     await repairIpv6();
     writeSysctl('net.ipv6.ip_nonlocal_bind', 1);
-    const r = await sh('ip', ['-6', 'route', 'replace', 'local', prefixStr(v6prefix), 'dev', 'lo']);
-    if (!r.ok) log('warn', `route locale IPv6 : ${r.out}`);
 
     // 0) Témoin : l'adresse principale du serveur sort-elle en IPv6 ? Sinon, inutile d'aller plus loin (pas de route IPv6).
+    let mainOk = false;
     if (publicIpv6) {
       const base = await probe6(publicIpv6);
+      mainOk = base.ok;
       if (!base.ok) log('warn', `IPv6 : l'adresse principale ${publicIpv6} ne sort pas non plus (${base.why}) — connectivité IPv6 du serveur à vérifier.`);
     }
-    // 1) Préfixe routé vers ce serveur : une adresse prise AU HASARD doit sortir.
-    const p1 = await probe6(randomInPrefix(v6prefix));
-    if (p1.ok) {
-      v6mode = 'routed';
-      log('info', `IPv6 : préfixe ${prefixStr(v6prefix)} routé — toutes les adresses sont utilisables.`);
-    } else {
-      log('info', `IPv6 : préfixe non routé (${p1.why}) — essai en mode « sur le lien » avec ndppd.`);
-      const nd = await startNdppd();
-      const p2 = nd ? await probe6(randomInPrefix(v6prefix)) : { ok: false, why: 'ndppd ne démarre pas' };
-      if (p2.ok) {
-        // 2) Préfixe « sur le lien » : ndppd répond pour tout le préfixe.
-        v6mode = 'ndp';
-        log('info', `IPv6 : préfixe ${prefixStr(v6prefix)} sur le lien — ndppd actif, toutes les adresses sont utilisables.`);
+    // Préfixes candidats : celui imposé, sinon le plus large détecté (/48, /56…) puis le /64 de l'adresse principale.
+    const cands = [widest];
+    if (!forced && main && widest.len < 64) cands.push(makePrefix(main.address, 64));
+    for (const cand of cands) {
+      v6prefix = cand;
+      v6set = new Set((want.ipv6List || []).filter((a) => inPrefix(a, cand)));
+      if (await tryPrefix(cand)) break;
+      await sh('ip', ['-6', 'route', 'del', 'local', prefixStr(cand), 'dev', 'lo']);
+    }
+    if (v6mode === 'none') {
+      v6mode = 'failed';
+      v6prefix = widest;
+      if (mainOk) {
+        v6reason = 'filtered';
+        log('warn', `IPv6 : seule l'adresse principale ${publicIpv6} sort ; toute autre adresse du préfixe est bloquée, même posée sur l'interface. L'hébergeur filtre les adresses (anti-usurpation) : demandez-lui de router le préfixe vers ce serveur ou de lever ce filtrage. Nouvel essai automatique toutes les 30 min.`);
       } else {
-        log('info', `IPv6 : ndppd sans effet (${p2.why}) — essai avec les adresses posées sur l'interface.`);
-        stopNdppd();
-        // 3) Repli robuste : les adresses listées sont posées sur l'interface (/128, sans détection de doublon) : le noyau répond
-        //    lui-même aux demandes de voisinage, comme pour l'adresse principale. Seules ces adresses sont alors utilisées.
-        const list = [...v6set];
-        if (list.length) {
-          const b = await sh('ip', ['-6', '-force', '-batch', '-'], list.map((a) => `addr replace ${a}/128 dev ${iface} nodad`).join('\n') + '\n');
-          if (!b.ok) log('warn', `IPv6 : ajout des adresses sur ${iface} : ${b.out.slice(0, 300)}`);
-          await new Promise((r) => setTimeout(r, 1500));
-          const p3 = await probe6(list[Math.floor(Math.random() * list.length)]);
-          if (p3.ok) {
-            v6mode = 'ndp';
-            v6set.listedOnly = true;
-            v6assigned = true;
-            log('info', `IPv6 : ${list.length} adresses listées posées sur ${iface} — elles sont utilisables (le reste du préfixe ne l'est pas).`);
-          } else {
-            log('warn', `IPv6 : même posées sur l'interface, les adresses ne sortent pas (${p3.why}).`);
-            await removeAssigned(list);
-          }
-        }
-        if (v6mode === 'none') {
-          v6mode = 'failed';
-          log('warn', `IPv6 : aucune sortie possible avec le préfixe ${prefixStr(v6prefix)}. Lancez « Diagnostic réseau » depuis le panel, et vérifiez chez l'hébergeur que le préfixe est attribué à ce serveur sans filtrage d'adresses (anti-usurpation).`);
-        }
+        v6reason = 'no_ipv6';
+        log('warn', `IPv6 : aucune sortie IPv6, même avec l'adresse principale. Vérifiez la connectivité IPv6 du serveur chez l'hébergeur.`);
       }
     }
   }

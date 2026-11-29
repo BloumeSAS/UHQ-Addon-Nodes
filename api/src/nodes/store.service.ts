@@ -78,6 +78,8 @@ export interface NodeCaps {
   ipv6_mode: 'routed' | 'ndp' | 'failed' | 'none';
   ipv6_gateway: string | null;
   ipv6_repaired: boolean;
+  /** Raison d'un échec IPv6 : filtered = seule l'adresse principale sort (filtrage de l'hébergeur), no_ipv6 = aucune sortie. */
+  ipv6_reason?: 'filtered' | 'no_ipv6' | '';
   smtp_blocked: boolean;
   smtp_firewall: boolean;
 }

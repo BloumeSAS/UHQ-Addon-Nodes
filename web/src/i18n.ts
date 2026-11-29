@@ -63,6 +63,8 @@ const fr: Dict = {
   'a.diagnose': 'Diagnostic réseau',
   instRunning: 'Installation en cours', instFailed: 'Installation échouée', instUnknown: 'Nouveau serveur', instSince: 'Démarrée {ago}',
   'step.checks': 'Vérifications du serveur', 'step.config': 'Configuration (nom, port)', 'step.docker': 'Installation de Docker', 'step.build': 'Construction de l’agent', 'step.starting': 'Démarrage et connexion',
+  v6filteredHint: 'IPv6 bloquée par l’hébergeur : seule l’adresse principale sort, toute autre adresse du préfixe {p} est filtrée (anti-usurpation). Demandez à l’hébergeur de router le préfixe vers ce serveur ou de lever le filtrage IPv6 ; l’agent réessaie seul toutes les 30 min.',
+  v6noneHint: 'Aucune sortie IPv6, même avec l’adresse principale : la connectivité IPv6 du serveur est à vérifier chez l’hébergeur.',
   results: 'Dernières commandes', noLogs: 'Aucun journal.', saved: 'Enregistré',
   wPending: 'Installation en attente', wNodes: '{on}/{all} nodes en ligne', wIps: '{n} IP',
 };
@@ -127,6 +129,8 @@ const en: Dict = {
   'a.diagnose': 'Network diagnostics',
   instRunning: 'Installing', instFailed: 'Install failed', instUnknown: 'New server', instSince: 'Started {ago}',
   'step.checks': 'Server checks', 'step.config': 'Configuration (name, port)', 'step.docker': 'Installing Docker', 'step.build': 'Building the agent', 'step.starting': 'Starting and connecting',
+  v6filteredHint: 'IPv6 blocked by the host: only the main address gets out, every other address of prefix {p} is filtered (anti-spoofing). Ask the host to route the prefix to this server or lift the IPv6 filtering; the agent retries by itself every 30 min.',
+  v6noneHint: 'No IPv6 exit, even with the main address: check the server IPv6 connectivity with the host.',
   results: 'Latest commands', noLogs: 'No logs.', saved: 'Saved',
   wPending: 'Install pending', wNodes: '{on}/{all} nodes online', wIps: '{n} IPs',
 };

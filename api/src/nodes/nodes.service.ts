@@ -752,6 +752,7 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
       ipv6_mode: modes.includes(c.ipv6_mode) ? c.ipv6_mode : 'none',
       ipv6_gateway: c.ipv6_gateway && net.isIPv6(String(c.ipv6_gateway).split('%')[0]) ? String(c.ipv6_gateway).slice(0, 60) : null,
       ipv6_repaired: !!c.ipv6_repaired,
+      ipv6_reason: ['filtered', 'no_ipv6'].includes(c.ipv6_reason) ? c.ipv6_reason : '',
       smtp_blocked: !!c.smtp_blocked,
       smtp_firewall: !!c.smtp_firewall,
     };
