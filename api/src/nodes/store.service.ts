@@ -116,7 +116,7 @@ export interface NodeRec {
   hostInfo: { hostname?: string; os?: string | null; kernel?: string; arch?: string } | null;
   country: string | null;
   caps?: NodeCaps | null;
-  history: { t: number; cpu: number | null; mem: number | null; conns: number; rx: number; tx: number }[];
+  history: { t: number; cpu: number | null; mem: number | null; conns: number; total?: number; rx: number; tx: number }[];
   logs: { at: number; level: string; msg: string }[];
   commands: { id: string; action: string; at: number }[];
   results: { id: string; action: string; ok: boolean; message: string; at: number }[];
@@ -129,6 +129,18 @@ interface StoreData {
   nodes: Record<string, NodeRec>;
   /** Commande d'installation « générique » de la page Nodes (usage unique, 2 h) : la node est créée à son inscription. */
   join?: { token: string; expiresAt: number } | null;
+  /** Installations en cours (clé = empreinte du jeton) : affichées sur la page Nodes jusqu'à l'inscription, l'annulation ou l'échec. */
+  installs?: Record<string, InstallProgress>;
+}
+
+export interface InstallProgress {
+  hostname: string;
+  name: string;
+  step: string;
+  status: 'running' | 'failed';
+  message: string;
+  startedAt: number;
+  updatedAt: number;
 }
 
 /** Persistance JSON atomique (fichier 0600), mise de côté d'un fichier illisible — même mécanique que les autres addons. */
@@ -149,7 +161,7 @@ export class StoreService implements OnModuleInit {
     try {
       if (fs.existsSync(this.dbPath)) {
         const p = JSON.parse(fs.readFileSync(this.dbPath, 'utf8'));
-        this.data = { settings: { ...DEFAULT_SETTINGS, ...(p?.settings ?? {}) }, nodes: p?.nodes && typeof p.nodes === 'object' ? p.nodes : {}, join: p?.join ?? null };
+        this.data = { settings: { ...DEFAULT_SETTINGS, ...(p?.settings ?? {}) }, nodes: p?.nodes && typeof p.nodes === 'object' ? p.nodes : {}, join: p?.join ?? null, installs: {} };
         this.logger.log(`Données chargées depuis ${this.dbPath}`);
       } else {
         this.persistNow();

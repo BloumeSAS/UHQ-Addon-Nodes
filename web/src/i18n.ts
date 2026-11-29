@@ -49,7 +49,7 @@ const fr: Dict = {
   installReinstall: 'Utilisez cette commande pour réinstaller la node (nouveau serveur, réinstallation) : l’ancienne installation cessera de fonctionner.',
 
   tabOverview: 'Aperçu', tabIps: 'Adresses IP', tabConfig: 'Configuration', tabLogs: 'Journaux', tabAccess: 'Connexion',
-  chartCpu: 'CPU (%)', chartMem: 'RAM (%)', chartConns: 'Connexions', chartTraffic: 'Débit (Mo/min)', noHistory: 'Pas encore d’historique.',
+  chartCpu: 'CPU (%)', chartMem: 'RAM (%)', chartConns: 'Connexions par minute', chartTraffic: 'Débit (Mo/min)', noHistory: 'Pas encore d’historique.',
   system: 'Système', hostname: 'Nom d’hôte', os: 'Système', kernel: 'Noyau', arch: 'Architecture', cpus: 'Cœurs', load: 'Charge', iface: 'Interface',
   publicIpv4: 'IPv4 publique', publicIpv6: 'IPv6', prefix: 'Préfixe IPv6', refused: 'Refusées', errors: 'Erreurs',
   ipsHint: 'Chaque IP est une ligne de la catégorie de la node dans Pool de proxies. Nom d’utilisateur = sortie par cette IP.',
@@ -60,6 +60,9 @@ const fr: Dict = {
   'type.dual-stack': 'IPv4 + IPv6', 'type.ipv4-only': 'IPv4 seule', 'type.ipv6-only': 'IPv6 seule', 'type.none': 'Aucune sortie',
   nodeType: 'Type', gateway: 'Passerelle IPv6', smtp: 'SMTP sortant', smtpBoth: 'Bloqué (proxy + pare-feu)', smtpApp: 'Bloqué (proxy)', v6repaired: 'réparée',
   v6failedHint: 'IPv6 inutilisable : aucune adresse du préfixe {p} ne sort. Vérifiez que le préfixe est bien attribué et routé vers ce serveur (panneau de l’hébergeur), puis « Relire le réseau ».',
+  'a.diagnose': 'Diagnostic réseau',
+  instRunning: 'Installation en cours', instFailed: 'Installation échouée', instUnknown: 'Nouveau serveur', instSince: 'Démarrée {ago}',
+  'step.checks': 'Vérifications du serveur', 'step.config': 'Configuration (nom, port)', 'step.docker': 'Installation de Docker', 'step.build': 'Construction de l’agent', 'step.starting': 'Démarrage et connexion',
   results: 'Dernières commandes', noLogs: 'Aucun journal.', saved: 'Enregistré',
   wPending: 'Installation en attente', wNodes: '{on}/{all} nodes en ligne', wIps: '{n} IP',
 };
@@ -110,7 +113,7 @@ const en: Dict = {
   installReinstall: 'Use this command to reinstall the node (new server, reinstall): the old installation stops working.',
 
   tabOverview: 'Overview', tabIps: 'IP addresses', tabConfig: 'Configuration', tabLogs: 'Logs', tabAccess: 'Access',
-  chartCpu: 'CPU (%)', chartMem: 'RAM (%)', chartConns: 'Connections', chartTraffic: 'Throughput (MB/min)', noHistory: 'No history yet.',
+  chartCpu: 'CPU (%)', chartMem: 'RAM (%)', chartConns: 'Connections per minute', chartTraffic: 'Throughput (MB/min)', noHistory: 'No history yet.',
   system: 'System', hostname: 'Hostname', os: 'OS', kernel: 'Kernel', arch: 'Architecture', cpus: 'Cores', load: 'Load', iface: 'Interface',
   publicIpv4: 'Public IPv4', publicIpv6: 'IPv6', prefix: 'IPv6 prefix', refused: 'Refused', errors: 'Errors',
   ipsHint: 'Each IP is a line of the node category in Proxy pool. Username = exit through this IP.',
@@ -121,6 +124,9 @@ const en: Dict = {
   'type.dual-stack': 'IPv4 + IPv6', 'type.ipv4-only': 'IPv4 only', 'type.ipv6-only': 'IPv6 only', 'type.none': 'No exit',
   nodeType: 'Type', gateway: 'IPv6 gateway', smtp: 'Outbound SMTP', smtpBoth: 'Blocked (proxy + firewall)', smtpApp: 'Blocked (proxy)', v6repaired: 'repaired',
   v6failedHint: 'IPv6 unusable: no address of prefix {p} gets out. Check the prefix is assigned and routed to this server (host panel), then "Re-read network".',
+  'a.diagnose': 'Network diagnostics',
+  instRunning: 'Installing', instFailed: 'Install failed', instUnknown: 'New server', instSince: 'Started {ago}',
+  'step.checks': 'Server checks', 'step.config': 'Configuration (name, port)', 'step.docker': 'Installing Docker', 'step.build': 'Building the agent', 'step.starting': 'Starting and connecting',
   results: 'Latest commands', noLogs: 'No logs.', saved: 'Saved',
   wPending: 'Install pending', wNodes: '{on}/{all} nodes online', wIps: '{n} IPs',
 };

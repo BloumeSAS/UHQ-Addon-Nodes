@@ -33,7 +33,7 @@ export class NodesController {
   async list(@Req() req: Request) {
     await this.admin(req);
     const configured = !!this.nodes.agentBase();
-    return { nodes: this.nodes.list(), agentVersion: this.nodes.agentVersion, configured, join: configured ? this.nodes.joinCommand() : null };
+    return { nodes: this.nodes.list(), installs: this.nodes.installsView(), agentVersion: this.nodes.agentVersion, configured, join: configured ? this.nodes.joinCommand() : null };
   }
 
   /** Nouvelle commande d'installation (l'ancienne cesse de fonctionner). */

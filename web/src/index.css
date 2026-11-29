@@ -189,7 +189,7 @@ textarea.input { resize: vertical; min-height: 4.5rem; }
 .modal-body { padding: 1.1rem 1.25rem; }
 .modal-foot { display: flex; justify-content: flex-end; gap: 0.5rem; padding: 0.9rem 1.25rem; border-top: 1px solid var(--border); flex-wrap: wrap; position: sticky; bottom: 0; background: var(--bg); }
 .drawer-overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.5); z-index: 100; display: flex; justify-content: flex-end; animation: fade .15s; }
-.drawer { width: min(540px, 100%); height: 100%; overflow-y: auto; background: var(--bg); border-left: 1px solid var(--border); box-shadow: var(--shadow-lg); animation: slide .18s; display: flex; flex-direction: column; }
+.drawer { width: min(960px, 100%); height: 100%; overflow-y: auto; background: var(--bg); border-left: 1px solid var(--border); box-shadow: var(--shadow-lg); animation: slide .18s; display: flex; flex-direction: column; }
 .drawer .modal-head { position: sticky; top: 0; }
 @keyframes fade { from { opacity: 0; } }
 @keyframes pop { from { opacity: 0; transform: translateY(8px) scale(.98); } }
@@ -213,7 +213,7 @@ textarea.input { resize: vertical; min-height: 4.5rem; }
 /* ─── Graphiques ───────────────────────────────────────────────────────────── */
 .chart { position: relative; }
 .chart svg { display: block; width: 100%; height: auto; overflow: visible; }
-.chart-tip { position: absolute; top: 0; transform: translate(-50%, -110%); background: var(--bg); border: 1px solid var(--border); border-radius: 0.5rem; padding: 0.35rem 0.6rem; font-size: 0.74rem; box-shadow: var(--shadow); pointer-events: none; white-space: nowrap; z-index: 3; }
+.chart-tip { position: absolute; top: 4px; transform: translateX(-50%); background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 0.45rem; padding: 0.3rem 0.55rem; font-size: 0.72rem; white-space: nowrap; display: flex; flex-direction: column; align-items: center; pointer-events: none; box-shadow: var(--shadow-lg); z-index: 2; }
 .hbar { display: grid; grid-template-columns: minmax(6rem, 34%) 1fr minmax(5rem, auto); gap: 0.6rem; align-items: center; font-size: 0.8rem; }
 .hbar-track { background: var(--bg2); border-radius: 5px; height: 10px; overflow: hidden; }
 .hbar-fill { height: 100%; border-radius: 5px; background: var(--primary); }
@@ -317,3 +317,24 @@ textarea.input { resize: vertical; min-height: 4.5rem; }
 .logbox { max-height: 60vh; overflow: auto; background: var(--bg2); border: 1px solid var(--border); border-radius: 0.55rem; padding: 0.6rem; font-size: 0.72rem; line-height: 1.5; }
 .logbox .log-warn { color: var(--amber); }
 .logbox .log-error { color: var(--red); }
+
+.drawer .tabs { flex-wrap: wrap; overflow: visible; }
+.chart-card { padding: 0.9rem 1rem; display: flex; flex-direction: column; gap: 0.5rem; }
+.chart-now { font-weight: 700; font-variant-numeric: tabular-nums; color: var(--primary); }
+.chart-area { position: relative; cursor: crosshair; }
+.chart-grid { stroke: var(--border); stroke-dasharray: 3 3; stroke-width: 1; }
+.chart-cursor { stroke: var(--fg2); stroke-width: 1; opacity: 0.6; }
+.chart-max { position: absolute; top: 2px; right: 4px; font-size: 0.62rem; color: var(--fg2); pointer-events: none; }
+.chart-dot { position: absolute; width: 9px; height: 9px; margin: -4.5px 0 0 -4.5px; border-radius: 50%; background: var(--primary); border: 2px solid var(--bg); pointer-events: none; }
+.chart-tip span { opacity: 0.75; font-size: 0.66rem; }
+.install-card { border-top: 3px solid var(--amber); }
+.install-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.35rem; font-size: 0.82rem; color: var(--fg2); }
+.install-steps li { display: flex; align-items: center; gap: 0.55rem; }
+.install-steps .dot { width: 1.3rem; height: 1.3rem; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 0.68rem; font-weight: 700; background: var(--bg2); border: 1px solid var(--border); }
+.install-steps li.done { color: var(--fg); }
+.install-steps li.done .dot { background: var(--green, #16a34a); border-color: transparent; color: #fff; }
+.install-steps li.now { color: var(--fg); font-weight: 600; }
+.install-steps li.now .dot { background: var(--amber); border-color: transparent; color: #fff; animation: pulse 1.2s ease-in-out infinite; }
+.install-steps li.bad .dot { background: var(--red); border-color: transparent; color: #fff; }
+.spinner-sm { width: 10px; height: 10px; border-width: 2px; }
+@keyframes pulse { 50% { opacity: 0.45; } }

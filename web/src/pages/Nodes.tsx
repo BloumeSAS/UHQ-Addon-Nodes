@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { MouseEvent, useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { useAddon } from '../context';
 import { useT } from '../i18n';
@@ -42,11 +42,12 @@ export interface NodeView {
   sync: { at: number; ok: boolean; total: number; message: string } | null;
   results: { id: string; action: string; ok: boolean; message: string; at: number }[];
   pendingCommands: string[];
-  history?: { t: number; cpu: number | null; mem: number | null; conns: number; rx: number; tx: number }[];
+  history?: { t: number; cpu: number | null; mem: number | null; conns: number; total?: number; rx: number; tx: number }[];
   logs?: { at: number; level: string; msg: string }[];
   lines?: { egress: string; username: string; rotate: boolean }[];
 }
-interface ListResp { nodes: NodeView[]; agentVersion: string; configured: boolean; join: { command: string; expiresAt: number } | null }
+interface InstallView { id: string; hostname: string; name: string; step: string; status: 'running' | 'failed'; message: string; startedAt: number; updatedAt: number }
+interface ListResp { nodes: NodeView[]; installs?: InstallView[]; agentVersion: string; configured: boolean; join: { command: string; expiresAt: number } | null }
 
 const fmtBytes = (b: number) => {
   if (!b) return '0 o';
@@ -74,16 +75,54 @@ function Bar({ label, value, sub }: { label: string; value: number | null; sub?:
 }
 
 /** Mini graphique (SVG) d'une série de valeurs. */
-function Spark({ values, height = 70 }: { values: number[]; height?: number }) {
-  if (values.length < 2) return <div className="text-xs text-muted">—</div>;
-  const w = 300;
-  const max = Math.max(1, ...values);
-  const pts = values.map((v, i) => `${(i / (values.length - 1)) * w},${height - (v / max) * (height - 4) - 2}`).join(' ');
+/**
+ * Graphique d'une série (un point par minute) : au survol, ligne verticale + valeur et heure du point le plus proche.
+ * `max` fixe l'échelle (100 pour un pourcentage), sinon elle suit la plus grande valeur.
+ */
+function Chart({ title, points, fmt, max: fixedMax, height = 110 }: { title: string; points: { t: number; v: number }[]; fmt: (v: number) => string; max?: number; height?: number }) {
+  const [hover, setHover] = useState<number | null>(null);
+  const last = points[points.length - 1];
+  const w = 600;
+  const max = fixedMax ?? Math.max(1e-9, ...points.map((p) => p.v)) * 1.1;
+  const x = (i: number) => (points.length < 2 ? w / 2 : (i / (points.length - 1)) * w);
+  const y = (v: number) => height - (Math.min(v, max) / max) * (height - 6) - 3;
+  const pts = points.map((p, i) => `${x(i)},${y(p.v)}`).join(' ');
+  const hp = hover !== null ? points[hover] : null;
+  const onMove = (e: MouseEvent<HTMLDivElement>) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const i = Math.round(((e.clientX - r.left) / r.width) * (points.length - 1));
+    setHover(Math.max(0, Math.min(points.length - 1, i)));
+  };
   return (
-    <svg viewBox={`0 0 ${w} ${height}`} width="100%" height={height} preserveAspectRatio="none" role="img">
-      <polyline points={`0,${height} ${pts} ${w},${height}`} fill="var(--primary)" opacity="0.12" stroke="none" />
-      <polyline points={pts} fill="none" stroke="var(--primary)" strokeWidth="1.6" vectorEffect="non-scaling-stroke" />
-    </svg>
+    <section className="card chart-card">
+      <header className="row-between">
+        <h3 className="card-title">{title}</h3>
+        <span className="chart-now">{last ? fmt(last.v) : '—'}</span>
+      </header>
+      {points.length < 2 ? (
+        <div className="text-xs text-muted">—</div>
+      ) : (
+        <div className="chart-area" style={{ height }} onMouseMove={onMove} onMouseLeave={() => setHover(null)}>
+          <svg viewBox={`0 0 ${w} ${height}`} width="100%" height={height} preserveAspectRatio="none" role="img" aria-label={title}>
+            <line x1="0" x2={w} y1={y(max)} y2={y(max)} className="chart-grid" vectorEffect="non-scaling-stroke" />
+            <line x1="0" x2={w} y1={y(max / 2)} y2={y(max / 2)} className="chart-grid" vectorEffect="non-scaling-stroke" />
+            <polyline points={`0,${height} ${pts} ${w},${height}`} fill="var(--primary)" opacity="0.12" stroke="none" />
+            <polyline points={pts} fill="none" stroke="var(--primary)" strokeWidth="1.8" vectorEffect="non-scaling-stroke" />
+            {hp && <line x1={x(hover!)} x2={x(hover!)} y1="0" y2={height} className="chart-cursor" vectorEffect="non-scaling-stroke" />}
+          </svg>
+          <span className="chart-max">{fmt(max)}</span>
+          {hp && (
+            <>
+              <span className="chart-dot" style={{ left: `${(x(hover!) / w) * 100}%`, top: y(hp.v) }} />
+              <div className="chart-tip" style={{ left: `${Math.min(80, Math.max(8, (x(hover!) / w) * 100))}%` }}>
+                <b>{fmt(hp.v)}</b>
+                <span>{new Date(hp.t).toLocaleString(undefined, { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}</span>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -106,6 +145,7 @@ export default function Nodes() {
   if (q.loading && !q.data) return <div className="page"><PageSkeleton /></div>;
   if (q.error && !q.data) return <div className="page"><ErrorBox message={q.error} onRetry={q.reload} /></div>;
   const { nodes, configured, join } = q.data!;
+  const installs = q.data!.installs ?? [];
   const online = nodes.filter((n) => n.status === 'online');
   const ips = online.reduce((s, n) => s + n.ipCount.v4 + n.ipCount.v6, 0);
 
@@ -123,7 +163,8 @@ export default function Nodes() {
           <Stat label={t('stTraffic')} value={fmtBytes(online.reduce((s, n) => s + (n.stats ? n.stats.rx + n.stats.tx : 0), 0))} />
         </div>
       )}
-      {nodes.length === 0 ? (
+      {installs.length > 0 && <Installs list={installs} />}
+      {nodes.length === 0 && installs.length === 0 ? (
         <Card><Empty icon="server" title={t('emptyTitle')} text={t('emptyText')} /></Card>
       ) : (
         <div className="node-grid">
@@ -276,6 +317,40 @@ function NodeCard({ n, onChanged, onDetail, onInstall }: { n: NodeView; onChange
   );
 }
 
+const STEPS = ['checks', 'config', 'docker', 'build', 'starting'];
+/** Installations lancées sur des serveurs : étape en cours, échec avec sa raison ; disparaissent à l'inscription ou à l'annulation. */
+function Installs({ list }: { list: InstallView[] }) {
+  const t = useT();
+  const { lang } = useAddon();
+  return (
+    <div className="node-grid">
+      {list.map((i) => {
+        const idx = Math.max(0, STEPS.indexOf(i.step));
+        return (
+          <section key={i.id} className="card node-card install-card">
+            <header className="row-between">
+              <div className="stack-sm" style={{ gap: '0.15rem', minWidth: 0 }}>
+                <h3 className="card-title truncate">{i.name || i.hostname || t('instUnknown')}</h3>
+                <span className="mono text-muted truncate">{i.hostname}</span>
+              </div>
+              {i.status === 'failed' ? <Badge tone="bad">{t('instFailed')}</Badge> : <Badge tone="warn"><span className="spinner spinner-sm" /> {t('instRunning')}</Badge>}
+            </header>
+            <ol className="install-steps">
+              {STEPS.map((s, k) => (
+                <li key={s} className={k < idx ? 'done' : k === idx ? (i.status === 'failed' ? 'bad' : 'now') : ''}>
+                  <span className="dot">{k < idx ? '✓' : k === idx && i.status === 'failed' ? '✗' : k + 1}</span>{t(`step.${s}`)}
+                </li>
+              ))}
+            </ol>
+            {i.status === 'failed' && i.message && <Notice tone="error">{i.message}</Notice>}
+            <span className="text-xs text-muted">{t('instSince', { ago: timeAgo(new Date(i.startedAt).toISOString(), lang) })}</span>
+          </section>
+        );
+      })}
+    </div>
+  );
+}
+
 /** Ajout d'une node : la commande est affichée directement ; le script fait le reste sur le serveur (vérifications, questions, installation). */
 function JoinCard({ join, onRenewed }: { join: { command: string; expiresAt: number }; onRenewed: () => void }) {
   const t = useT();
@@ -356,16 +431,18 @@ function OverviewTab({ n }: { n: NodeView }) {
   const t = useT();
   const { lang } = useAddon();
   const h = n.history ?? [];
-  const rate = h.slice(1).map((p, i) => Math.max(0, (p.rx + p.tx - (h[i].rx + h[i].tx)) / 1e6));
+  // Écart entre deux points (compteurs cumulés ; une remise à zéro au redémarrage de l'agent compte pour 0).
+  const delta = (get: (p: (typeof h)[number]) => number) => h.slice(1).map((p, i) => ({ t: p.t, v: Math.max(0, get(p) - get(h[i])) }));
+  const pct = (v: number) => `${v.toFixed(1)} %`;
   const s = n.stats;
   return (
     <div className="stack">
       {h.length < 2 ? <p className="text-sm text-muted">{t('noHistory')}</p> : (
         <div className="two-col">
-          <Card title={t('chartCpu')}><Spark values={h.map((p) => p.cpu ?? 0)} /></Card>
-          <Card title={t('chartMem')}><Spark values={h.map((p) => p.mem ?? 0)} /></Card>
-          <Card title={t('chartConns')}><Spark values={h.map((p) => p.conns)} /></Card>
-          <Card title={t('chartTraffic')}><Spark values={rate} /></Card>
+          <Chart title={t('chartCpu')} points={h.map((p) => ({ t: p.t, v: p.cpu ?? 0 }))} fmt={pct} max={100} />
+          <Chart title={t('chartMem')} points={h.map((p) => ({ t: p.t, v: p.mem ?? 0 }))} fmt={pct} max={100} />
+          <Chart title={t('chartConns')} points={delta((p) => p.total ?? 0)} fmt={(v) => `${Math.round(v)} /min`} />
+          <Chart title={t('chartTraffic')} points={delta((p) => (p.rx + p.tx) / 1e6)} fmt={(v) => `${v < 10 ? v.toFixed(2) : Math.round(v)} Mo/min`} />
         </div>
       )}
       <Card title={t('system')}>
@@ -464,6 +541,7 @@ function ConfigTab({ n, onChanged }: { n: NodeView; onChanged: () => void }) {
         <button className="btn btn-primary" onClick={save} disabled={busy}>{t('save')}</button>
         {n.enrolled && <button className="btn btn-outline" onClick={() => run('resync')} disabled={busy}><Icon name="refresh" size={13} />{t('a.resync')}</button>}
         {n.category && <button className="btn btn-outline" onClick={resync} disabled={busy}><Icon name="layers" size={13} />{t('a.sync')}</button>}
+        {n.enrolled && <button className="btn btn-outline" onClick={() => run('diagnose')} disabled={busy}><Icon name="activity" size={13} />{t('a.diagnose')}</button>}
         <button className="btn btn-outline" onClick={() => run('regenerate-ipv6')} disabled={busy || !n.ipv6Enabled}><Icon name="globe" size={13} />{t('a.regenerate-ipv6')}</button>
         <button className="btn btn-outline" onClick={() => run('rotate-credentials')} disabled={busy}><Icon name="key" size={13} />{t('a.rotate-credentials')}</button>
       </div>

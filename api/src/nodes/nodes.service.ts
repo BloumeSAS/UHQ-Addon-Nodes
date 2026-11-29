@@ -9,7 +9,7 @@ import { DEFAULT_SETTINGS, NodeCaps, NodeNet, NodeRec, NodesSettings, NodeStats,
 export const AGENT_FILES = ['agent.js', 'Dockerfile', 'update.sh', 'uninstall.sh'] as const;
 const INSTALL_TTL_MS = 2 * 3600_000;
 const HISTORY_MAX = 1440; // 24 h à 1 point par minute
-const ACTIONS = ['restart', 'update', 'resync', 'uninstall'] as const;
+const ACTIONS = ['restart', 'update', 'resync', 'uninstall', 'diagnose'] as const;
 export type NodeAction = (typeof ACTIONS)[number];
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -570,6 +570,7 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
   }
 
   enroll(t: string, info: any): { nodeId: string; secret: string } | null {
+    if (this.store.data.installs) delete this.store.data.installs[sha(t)];
     let n = this.byInstallToken(t);
     if (!n && this.isJoinToken(t)) {
       // Commande de la page Nodes : la node est créée maintenant (nom et port choisis sur le serveur) ; une RÉINSTALLATION sur le même
@@ -599,6 +600,41 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
     this.store.persist();
     this.logger.log(`Node « ${n.name} » inscrite (${n.hostInfo.hostname}).`);
     return { nodeId: n.id, secret };
+  }
+
+  /**
+   * Progression d'une installation lancée sur un serveur (script) : « en cours » sur la page Nodes ; annulée (Ctrl+C, session fermée)
+   * = retirée ; échouée = affichée 10 min avec la raison ; réussie = remplacée par la node à son inscription.
+   */
+  progress(t: string, body: any): boolean {
+    if (!this.tokenValid(t)) return false;
+    const key = sha(t);
+    const installs = (this.store.data.installs ??= {});
+    const status = String(body?.status ?? 'running');
+    const clean = (v: unknown, n: number) => String(v ?? '').replace(/[\x00-\x1f<>]/g, '').slice(0, n);
+    if (status === 'cancelled' || status === 'done') {
+      delete installs[key];
+    } else {
+      const prev = installs[key];
+      if (!prev && Object.keys(installs).length >= 50) return true;
+      installs[key] = {
+        hostname: clean(body?.hostname, 100) || prev?.hostname || '',
+        name: clean(body?.name, 50) || prev?.name || '',
+        step: ['checks', 'config', 'docker', 'build', 'starting'].includes(body?.step) ? body.step : prev?.step ?? 'checks',
+        status: status === 'failed' ? 'failed' : 'running',
+        message: clean(body?.message, 200),
+        startedAt: prev?.startedAt ?? Date.now(),
+        updatedAt: Date.now(),
+      };
+    }
+    this.store.persist();
+    return true;
+  }
+
+  installsView() {
+    return Object.entries(this.store.data.installs ?? {})
+      .map(([id, v]) => ({ id: id.slice(0, 12), ...v }))
+      .sort((a, b) => a.startedAt - b.startedAt);
   }
 
   /** Configuration poussée à l'agent. */
@@ -666,7 +702,7 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
     // Historique : 1 point par minute.
     const last = n.history[n.history.length - 1];
     if (!last || Date.now() - last.t >= 60_000) {
-      n.history.push({ t: Date.now(), cpu: stats.cpu, mem: stats.mem ? Math.round((stats.mem.used / Math.max(1, stats.mem.total)) * 1000) / 10 : null, conns: stats.conns, rx: stats.rx, tx: stats.tx });
+      n.history.push({ t: Date.now(), cpu: stats.cpu, mem: stats.mem ? Math.round((stats.mem.used / Math.max(1, stats.mem.total)) * 1000) / 10 : null, conns: stats.conns, total: stats.total, rx: stats.rx, tx: stats.tx });
       if (n.history.length > HISTORY_MAX) n.history.splice(0, n.history.length - HISTORY_MAX);
     }
     for (const l of Array.isArray(body?.logs) ? body.logs.slice(-50) : []) {
@@ -748,6 +784,15 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
     // Passage hors ligne : les IP de la node ne sont plus choisies par le moteur.
     for (const n of Object.values(this.store.data.nodes)) {
       if (n.install && n.install.expiresAt < Date.now() - 86_400_000) n.install = null;
+    }
+    // Installations sans nouvelles depuis 20 min (serveur coupé…) ou échouées depuis 10 min : retirées.
+    for (const [k, v] of Object.entries(this.store.data.installs ?? {})) {
+      if (Date.now() - v.updatedAt > (v.status === 'failed' ? 10 : 20) * 60_000) {
+        delete this.store.data.installs![k];
+        this.store.persist();
+      }
+    }
+    for (const n of Object.values(this.store.data.nodes)) {
       // Toutes les 2 min, l'état des lignes est réaffirmé même sans changement : le moteur du panel peut avoir marqué une ligne
       // hors service après des échecs passagers ; c'est l'addon (node en ligne ou non) qui fait foi.
       void this.syncNode(n, !n.sync || Date.now() - n.sync.at > 120_000);

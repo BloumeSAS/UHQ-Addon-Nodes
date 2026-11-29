@@ -66,6 +66,18 @@ export class AgentController {
     res.type('application/octet-stream').send(this.nodes.agentFile(name));
   }
 
+  /** Progression du script d'installation (page Nodes : « installation en cours »). */
+  @Post('progress')
+  @HttpCode(200)
+  progress(@Req() req: Request, @Body() body: any) {
+    this.guard(req);
+    if (!this.nodes.progress(String(body?.token ?? ''), body)) {
+      this.fail(req);
+      throw new NotFoundException();
+    }
+    return { ok: true };
+  }
+
   @Post('enroll')
   @HttpCode(200)
   enroll(@Req() req: Request, @Body() body: any) {

@@ -9,6 +9,7 @@ Addon officiel gratuit pour [UHQ Panel OS](https://github.com/BloumeSAS/UHQ-Pane
 [![Release](https://img.shields.io/github/v/release/BloumeSAS/UHQ-Addon-Nodes?color=f97316)](https://github.com/BloumeSAS/UHQ-Addon-Nodes/releases/latest)
 [![Licence : MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
 [![Docs](https://img.shields.io/badge/docs-en%20ligne-0ea5e9)](https://uhq-panel-os-docs.bloume.fr/addons/official/nodes)
+[![Vidéo](https://img.shields.io/badge/vid%C3%A9o-YouTube-red?logo=youtube)](https://youtu.be/H7gjjAf0CHA)
 
 [🇬🇧 English](README.md) · 🇫🇷 Français
 

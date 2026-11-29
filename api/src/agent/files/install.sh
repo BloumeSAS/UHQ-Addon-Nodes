@@ -9,7 +9,53 @@ MIN_RAM_MB=256
 if [ -t 1 ]; then R=$'\e[31m'; G=$'\e[32m'; Y=$'\e[33m'; B=$'\e[1m'; N=$'\e[0m'; else R=; G=; Y=; B=; N=; fi
 ok()   { echo "  ${G}✓${N} $*"; }
 warn() { echo "  ${Y}!${N} $*"; }
-fail() { echo ""; echo "${R}✗ $*${N}" >&2; echo "  Rien n'a été modifié sur ce serveur." >&2; exit 1; }
+STAGE=checks
+DONE=0
+NAME=""
+HOSTN="$(hostname 2>/dev/null || echo serveur)"
+# Progression envoyée au panel (la page Nodes affiche « installation en cours ») — jamais bloquant.
+report() { # report <étape> <état> [message]
+  local msg
+  msg="$(printf '%s' "${3:-}" | tr -d '"\\' | cut -c1-200)"
+  curl -fsS --max-time 5 -o /dev/null -H 'Content-Type: application/json' -X POST "$BASE/api/agent/progress" \
+    -d "{\"token\":\"$TOKEN\",\"step\":\"$1\",\"status\":\"$2\",\"hostname\":\"$HOSTN\",\"name\":\"$(printf '%s' "$NAME" | tr -d '"\\')\",\"message\":\"$msg\"}" 2>/dev/null || true
+}
+fail() {
+  echo ""; echo "${R}✗ $*${N}" >&2
+  case "$STAGE" in checks|config) echo "  Rien n'a été modifié sur ce serveur." >&2;; esac
+  DONE=1; report "$STAGE" failed "$*"; exit 1
+}
+# Ctrl+C, fermeture de la session SSH ou erreur imprévue : le panel retire l'installation en cours.
+on_exit() {
+  local c=$?
+  [ "$DONE" = 1 ] && return
+  if [ "$c" = 130 ] || [ "$c" = 0 ]; then report "$STAGE" cancelled; else report "$STAGE" failed "erreur inattendue (code $c), voir $LOG"; fi
+}
+trap on_exit EXIT
+trap 'echo ""; echo "${Y}Installation interrompue.${N}"; exit 130' INT TERM HUP
+LOG=/tmp/uhq-node-install.log
+# Étape longue avec un indicateur d'attente ; le détail va dans le journal, affiché seulement en cas d'échec.
+run_step() { # run_step "Libellé" commande…
+  local label="$1"; shift
+  "$@" >>"$LOG" 2>&1 &
+  local pid=$! i=0 sp='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏' t0
+  t0=$(date +%s)
+  if [ -t 1 ]; then
+    while kill -0 "$pid" 2>/dev/null; do
+      printf '\r  %s%s%s %s… %ss ' "$Y" "${sp:i%10:1}" "$N" "$label" "$(( $(date +%s) - t0 ))"
+      i=$((i + 1)); sleep 0.15
+    done
+    printf '\r\033[K'
+  else
+    echo "  → $label…"
+  fi
+  if ! wait "$pid"; then
+    echo "  ${R}✗${N} $label : échec. Dernières lignes du journal ($LOG) :" >&2
+    tail -n 15 "$LOG" | sed 's/^/      /' >&2
+    fail "$label : échec."
+  fi
+  ok "$label ($(( $(date +%s) - t0 )) s)"
+}
 TTY=""
 if [ -r /dev/tty ] && [ -w /dev/tty ] && [ -z "${UHQ_YES:-}" ] && (exec </dev/tty) 2>/dev/null; then TTY=/dev/tty; fi
 ask() { # ask "Question" "défaut" → réponse
@@ -22,6 +68,7 @@ echo ""
 echo "${B}UHQ Node — installation${N}"
 echo ""
 echo "${B}1. Vérifications du serveur${N}"
+report checks running
 
 # ── Droits et système ──
 [ "$(id -u)" = "0" ] || fail "Lancez ce script en root (ajoutez sudo devant bash)."
@@ -61,7 +108,10 @@ if [ "$P4" = 0 ] && [ "$P6" = 0 ]; then
     fail "Le panel est injoignable en HTTPS ($BASE).$HINT"
   fi
 fi
-ok "panel joignable$([ "$P4" = 1 ] && echo ' en IPv4')$([ "$P6" = 1 ] && echo ' en IPv6')"
+if [ "$P4" = 1 ] && [ "$P6" = 1 ]; then ok "panel joignable en IPv4 et en IPv6"
+elif [ "$P6" = 1 ]; then ok "panel joignable en IPv6"
+elif [ "$P4" = 1 ]; then ok "panel joignable en IPv4"
+else ok "panel joignable"; fi
 
 # ── Réseau : sorties publiques ──
 PUB4="$(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' | grep -Ev '^(10\.|127\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.)' | sort -u | tr '\n' ' ')"
@@ -96,6 +146,7 @@ port_busy() {
 
 echo ""
 echo "${B}2. Configuration${N}"
+STAGE=config; report config running
 NAME="${UHQ_NAME:-$(ask "Nom de la node" "${DEFAULT_NAME:-$(hostname)}")}"
 PORT="${UHQ_PORT:-$DEFAULT_PORT}"
 while :; do
@@ -122,9 +173,10 @@ case "$C" in o|O|y|Y|oui|yes) ;; *) fail "Installation annulée.";; esac
 set -e
 echo ""
 echo "${B}3. Installation${N}"
+: > "$LOG"
 if ! command -v docker >/dev/null 2>&1; then
-  echo "  → installation de Docker…"
-  curl -fsSL https://get.docker.com | sh >/dev/null
+  STAGE=docker; report docker running
+  run_step "Installation de Docker" sh -c "curl -fsSL https://get.docker.com | sh"
 fi
 systemctl enable --now docker >/dev/null 2>&1 || true
 docker info >/dev/null 2>&1 || { echo "${R}✗ Docker est installé mais ne répond pas (systemctl status docker).${N}" >&2; exit 1; }
@@ -139,11 +191,12 @@ OLD_ID="$(grep -o '"nodeId":"[a-f0-9]*"' "$DIR/agent.json" 2>/dev/null | cut -d'
 if [ "$REINSTALL" = 1 ]; then rm -f "$DIR/agent.json"; fi
 JNAME="$(printf '%s' "$NAME" | tr -d '"\\' | cut -c1-50)"
 ( umask 077; printf '{"base":"%s","token":"%s","name":"%s","port":%s,"replaces":"%s"}' "$BASE" "$TOKEN" "$JNAME" "$PORT" "${OLD_ID:-}" > "$DIR/enroll.json" )
-echo "  → construction et démarrage de l'agent…"
-BUILD_DIR="$DIR/build" HOST_DATA="$DIR" sh "$DIR/build/update.sh" >/dev/null
-ok "agent démarré (conteneur uhq-node)"
+STAGE=build; report build running
+run_step "Construction et démarrage de l'agent" env BUILD_DIR="$DIR/build" HOST_DATA="$DIR" sh "$DIR/build/update.sh"
+STAGE=starting; report starting running
 if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then ufw allow "$PORT"/tcp >/dev/null && ok "pare-feu ufw : port $PORT ouvert"; fi
 if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then firewall-cmd --permanent --add-port="$PORT"/tcp >/dev/null && firewall-cmd --reload >/dev/null && ok "pare-feu firewalld : port $PORT ouvert"; fi
 echo ""
+DONE=1; report starting done
 echo "${G}✅ Node « $NAME » installée.${N} Elle apparaît dans le panel d'ici quelques secondes."
 echo "   Ouvrez le port TCP $PORT dans le pare-feu de votre hébergeur s'il en a un."
