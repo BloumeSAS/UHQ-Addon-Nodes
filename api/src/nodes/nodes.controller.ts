@@ -1,0 +1,81 @@
+import { Body, Controller, Delete, Get, Param, Patch, Post, Put, Query, Req } from '@nestjs/common';
+import { Request } from 'express';
+import { PanelAuthService } from '../auth/panel-auth.service';
+import { NodesService } from './nodes.service';
+
+/**
+ * API d'administration (ADMIN uniquement, rôle vérifié PAR LE PANEL à chaque appel). Les réglages globaux sont édités dans le
+ * panel (Paramètres → Extensions → Nodes) via /api/settings ; la page de l'addon gère les nodes (ajout, actions, catégorie).
+ */
+@Controller('api')
+export class NodesController {
+  constructor(private readonly nodes: NodesService, private readonly auth: PanelAuthService) {}
+
+  @Get('settings')
+  async getSettings(@Req() req: Request) {
+    await this.auth.requireAdmin(req);
+    return { ...this.nodes.settings, agentVersion: this.nodes.agentVersion, agentBase: this.nodes.agentBase() };
+  }
+
+  @Put('settings')
+  async putSettings(@Req() req: Request, @Body() body: any) {
+    await this.auth.requireAdmin(req);
+    return { ...this.nodes.updateSettings(body ?? {}), agentVersion: this.nodes.agentVersion, agentBase: this.nodes.agentBase() };
+  }
+
+  @Get('nodes')
+  async list(@Req() req: Request) {
+    await this.auth.requireAdmin(req);
+    return { nodes: this.nodes.list(), agentVersion: this.nodes.agentVersion, configured: !!this.nodes.agentBase() };
+  }
+
+  @Get('nodes/:id')
+  async one(@Req() req: Request, @Param('id') id: string) {
+    await this.auth.requireAdmin(req);
+    return this.nodes.view(this.nodes.get(id), true);
+  }
+
+  @Post('nodes')
+  async create(@Req() req: Request, @Body() body: any) {
+    await this.auth.requireAdmin(req);
+    return this.nodes.create(body ?? {});
+  }
+
+  @Patch('nodes/:id')
+  async update(@Req() req: Request, @Param('id') id: string, @Body() body: any) {
+    await this.auth.requireAdmin(req);
+    return this.nodes.update(id, body ?? {});
+  }
+
+  @Post('nodes/:id/install')
+  async install(@Req() req: Request, @Param('id') id: string) {
+    await this.auth.requireAdmin(req);
+    return this.nodes.reinstall(id);
+  }
+
+  @Post('nodes/:id/action')
+  async action(@Req() req: Request, @Param('id') id: string, @Body() body: { action?: string }) {
+    await this.auth.requireAdmin(req);
+    return this.nodes.action(id, String(body?.action ?? ''));
+  }
+
+  @Post('nodes/:id/category')
+  async category(@Req() req: Request, @Param('id') id: string) {
+    await this.auth.requireAdmin(req);
+    return this.nodes.createCategory(id);
+  }
+
+  @Post('nodes/:id/sync')
+  async sync(@Req() req: Request, @Param('id') id: string) {
+    await this.auth.requireAdmin(req);
+    const n = this.nodes.get(id);
+    await this.nodes.syncNode(n, true);
+    return this.nodes.view(n);
+  }
+
+  @Delete('nodes/:id')
+  async remove(@Req() req: Request, @Param('id') id: string, @Query('uninstall') uninstall?: string, @Query('deleteCategory') deleteCategory?: string) {
+    await this.auth.requireAdmin(req);
+    return this.nodes.remove(id, { uninstall: uninstall === '1', deleteCategory: deleteCategory === '1' });
+  }
+}

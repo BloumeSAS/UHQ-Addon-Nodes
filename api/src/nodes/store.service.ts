@@ -1,0 +1,175 @@
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import * as fs from 'fs';
+import * as path from 'path';
+
+/** Réglages : édités dans le panel (Paramètres → Extensions → Nodes), jamais dans la page de l'addon. */
+export interface NodesSettings {
+  /** Adresse publique du panel (https://panel.exemple.fr) : les nodes s'y connectent. Obligatoire pour installer une node. */
+  publicUrl: string;
+  /** URL publique de l'addon si déployé SÉPARÉMENT (sinon `publicUrl` + /addon-proxy/nodes). */
+  addonUrl: string;
+  /** Port du proxy sur les nouvelles nodes. */
+  defaultPort: number;
+  /** Nombre d'adresses IPv6 listées (une ligne par adresse dans le pool) pour les nouvelles nodes. */
+  ipv6Count: number;
+  /** Lignes « rotatives » (une IP différente à chaque connexion) en plus des lignes par IP. */
+  rotationLines: boolean;
+  /** Le proxy d'une node n'accepte que les connexions venant du panel (IP détectées automatiquement + liste ci-dessous). */
+  restrictToPanel: boolean;
+  extraAllowedIps: string;
+  /** Une node à jour est mise à jour automatiquement dès qu'une nouvelle version de l'agent est disponible. */
+  autoUpdate: boolean;
+  /** Sans nouvelles de la node depuis N s : hors ligne (ses IP ne sont plus utilisées). */
+  offlineAfterSec: number;
+  /** Une IPv6 qui vise un site sans IPv6 sort par l'IPv4 de la node (sinon la connexion échoue). */
+  v6FallbackV4: boolean;
+}
+
+export const DEFAULT_SETTINGS: NodesSettings = {
+  publicUrl: '',
+  addonUrl: '',
+  defaultPort: 28900,
+  ipv6Count: 256,
+  rotationLines: true,
+  restrictToPanel: true,
+  extraAllowedIps: '',
+  autoUpdate: false,
+  offlineAfterSec: 30,
+  v6FallbackV4: true,
+};
+
+export interface NodeStats {
+  cpu: number | null;
+  cpus: number;
+  load: number[];
+  mem: { total: number; used: number } | null;
+  disk: { total: number; used: number } | null;
+  uptime: number;
+  conns: number;
+  total: number;
+  rx: number;
+  tx: number;
+  refused: number;
+  errors: number;
+  proxy: boolean;
+}
+
+export interface NodeNet {
+  ipv4: string[];
+  publicIpv4: string | null;
+  publicIpv6: string | null;
+  v6prefix: string | null;
+  v6mode: 'routed' | 'ndp' | 'failed' | 'none';
+  v6listed: number;
+  iface: string | null;
+}
+
+export interface NodeRec {
+  id: string;
+  name: string;
+  createdAt: string;
+  enrolled: boolean;
+  /** Empreinte SHA-256 du secret de la node (jamais le secret lui-même). */
+  secretHash: string | null;
+  /** Jeton d'installation à usage unique (empreinte) et son expiration. */
+  install: { hash: string; expiresAt: number } | null;
+  // ── Configuration (poussée à l'agent) ──
+  host: string;
+  port: number;
+  user: string;
+  pass: string;
+  enabled: boolean;
+  ipv4Extra: string[];
+  ipv6Enabled: boolean;
+  ipv6Prefix: string;
+  ipv6Count: number;
+  ipv6List: string[];
+  ipv6ListPrefix: string | null;
+  rotationLines: boolean;
+  configVersion: number;
+  // ── Catégorie du panel ──
+  category: string | null;
+  color: string;
+  // ── État remonté par l'agent ──
+  lastSeen: number | null;
+  version: string | null;
+  stats: NodeStats | null;
+  net: NodeNet | null;
+  hostInfo: { hostname?: string; os?: string | null; kernel?: string; arch?: string } | null;
+  country: string | null;
+  history: { t: number; cpu: number | null; mem: number | null; conns: number; rx: number; tx: number }[];
+  logs: { at: number; level: string; msg: string }[];
+  commands: { id: string; action: string; at: number }[];
+  results: { id: string; action: string; ok: boolean; message: string; at: number }[];
+  sync: { at: number; ok: boolean; total: number; message: string; sig: string } | null;
+  lastUpdateAt: number | null;
+}
+
+interface StoreData {
+  settings: NodesSettings;
+  nodes: Record<string, NodeRec>;
+}
+
+/** Persistance JSON atomique (fichier 0600), mise de côté d'un fichier illisible — même mécanique que les autres addons. */
+@Injectable()
+export class StoreService implements OnModuleInit {
+  private readonly logger = new Logger(StoreService.name);
+  private readonly dbPath: string;
+  data: StoreData = { settings: { ...DEFAULT_SETTINGS }, nodes: {} };
+  private readOnly = false;
+  private timer: NodeJS.Timeout | null = null;
+
+  constructor() {
+    const defaultDb = path.resolve(__dirname, '..', '..', '..', 'nodes-data.json');
+    this.dbPath = path.resolve(process.env.DB_PATH ?? defaultDb);
+  }
+
+  onModuleInit() {
+    try {
+      if (fs.existsSync(this.dbPath)) {
+        const p = JSON.parse(fs.readFileSync(this.dbPath, 'utf8'));
+        this.data = { settings: { ...DEFAULT_SETTINGS, ...(p?.settings ?? {}) }, nodes: p?.nodes && typeof p.nodes === 'object' ? p.nodes : {} };
+        this.logger.log(`Données chargées depuis ${this.dbPath}`);
+      } else {
+        this.persistNow();
+      }
+    } catch {
+      const aside = `${this.dbPath}.corrupt-${Date.now()}`;
+      try {
+        fs.renameSync(this.dbPath, aside);
+        this.logger.error(`${this.dbPath} illisible — conservé sous ${aside} ; démarrage avec des données vides.`);
+      } catch {
+        this.logger.error(`${this.dbPath} illisible et impossible à mettre de côté — écritures désactivées pour ne rien écraser.`);
+        this.readOnly = true;
+      }
+    }
+  }
+
+  restore(d: Partial<StoreData>): void {
+    this.data = { settings: { ...DEFAULT_SETTINGS, ...(d.settings ?? {}) }, nodes: d.nodes && typeof d.nodes === 'object' ? d.nodes : {} };
+    this.persistNow();
+  }
+
+  persist(): void {
+    if (this.timer) return;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this.persistNow();
+    }, 1000);
+  }
+
+  persistNow(): void {
+    if (this.readOnly) return;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    const tmp = this.dbPath + '.tmp';
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(this.data), { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmp, this.dbPath);
+    } catch (err) {
+      this.logger.error('Erreur de persistance :', err);
+    }
+  }
+}

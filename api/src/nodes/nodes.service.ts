@@ -1,0 +1,663 @@
+import { BadRequestException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { createHash, randomBytes, timingSafeEqual } from 'crypto';
+import * as fs from 'fs';
+import * as net from 'net';
+import * as path from 'path';
+import { PanelService, SyncLine } from './panel.service';
+import { DEFAULT_SETTINGS, NodeNet, NodeRec, NodesSettings, NodeStats, StoreService } from './store.service';
+
+export const AGENT_FILES = ['agent.js', 'Dockerfile', 'update.sh', 'uninstall.sh'] as const;
+const INSTALL_TTL_MS = 2 * 3600_000;
+const HISTORY_MAX = 1440; // 24 h à 1 point par minute
+const ACTIONS = ['restart', 'update', 'resync', 'uninstall'] as const;
+export type NodeAction = (typeof ACTIONS)[number];
+
+const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+const token = (n = 32) => randomBytes(n).toString('base64url');
+const eq = (a: string, b: string) => {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && timingSafeEqual(x, y);
+};
+
+/** Dossier des fichiers de l'agent (copiés dans dist/agent/files par nest-cli). */
+function agentDir(): string {
+  const a = path.join(__dirname, '..', 'agent', 'files');
+  return fs.existsSync(a) ? a : path.join(process.cwd(), 'src', 'agent', 'files');
+}
+
+function v6groups(addr: string): number[] | null {
+  const a = addr.split('%')[0];
+  const [head, tail] = a.split('::');
+  const h = head ? head.split(':') : [];
+  const t = tail ? tail.split(':') : [];
+  const fill = a.includes('::') ? 8 - h.length - t.length : 0;
+  const g = [...h, ...Array(Math.max(0, fill)).fill('0'), ...t].map((x) => parseInt(x || '0', 16));
+  return g.length === 8 && g.every((x) => Number.isInteger(x) && x >= 0 && x <= 0xffff) ? g : null;
+}
+
+/** Préfixe /64 normalisé (« 2a01:4f8:1:2 ») d'une saisie « 2a01:4f8:1:2::/64 » ou d'une adresse. */
+export function normalizePrefix(input: string): string | null {
+  const raw = String(input ?? '').trim().replace(/\/\d+$/, '');
+  if (!raw) return null;
+  const g = v6groups(raw.endsWith('::') ? raw + '1' : raw);
+  return g ? g.slice(0, 4).map((x) => x.toString(16)).join(':') : null;
+}
+
+function randomInPrefix(prefix: string): string {
+  const g = prefix.split(':').map((x) => parseInt(x, 16));
+  const r = randomBytes(8);
+  for (let i = 0; i < 4; i++) g.push(r.readUInt16BE(i * 2));
+  if (g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] <= 1) g[7] = 2 + (r[0] % 200);
+  return g.map((x) => x.toString(16)).join(':');
+}
+
+const isPublic4 = (ip: string) => {
+  if (!net.isIPv4(ip)) return false;
+  const [a, b] = ip.split('.').map(Number);
+  return !(a === 10 || a === 127 || a === 0 || a >= 224 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254));
+};
+
+@Injectable()
+export class NodesService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(NodesService.name);
+  private timer: NodeJS.Timeout | null = null;
+  private panelIps: string[] = [];
+  private panelIpsAt = 0;
+  private poolsCheckAt = 0;
+  private readonly syncing = new Set<string>();
+  readonly agentVersion: string;
+
+  constructor(private readonly store: StoreService, private readonly panel: PanelService) {
+    const src = fs.readFileSync(path.join(agentDir(), 'agent.js'), 'utf8');
+    this.agentVersion = /AGENT_VERSION = '([^']+)'/.exec(src)?.[1] ?? '0.0.0';
+  }
+
+  onModuleInit() {
+    this.timer = setInterval(() => void this.tick().catch((e) => this.logger.warn(`Supervision : ${e.message}`)), 10_000);
+    this.timer.unref();
+    void this.refreshPanelIps();
+  }
+
+  onModuleDestroy() {
+    if (this.timer) clearInterval(this.timer);
+    this.store.persistNow();
+  }
+
+  get settings(): NodesSettings {
+    return this.store.data.settings;
+  }
+
+  /** Adresse que les nodes appellent (script d'installation, battements). */
+  agentBase(): string | null {
+    const s = this.settings;
+    const addon = s.addonUrl.trim().replace(/\/+$/, '');
+    if (addon) return addon;
+    const pub = s.publicUrl.trim().replace(/\/+$/, '');
+    return pub ? `${pub}/addon-proxy/nodes` : null;
+  }
+
+  // ───────────────────────────── réglages ─────────────────────────────
+
+  updateSettings(input: Partial<NodesSettings>): NodesSettings {
+    const s = { ...this.settings };
+    const url = (v: unknown) => {
+      const t = String(v ?? '').trim().replace(/\/+$/, '');
+      if (!t) return '';
+      let u: URL;
+      try {
+        u = new URL(t);
+      } catch {
+        throw new BadRequestException(`URL invalide : ${t}`);
+      }
+      if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new BadRequestException('URL http(s) attendue');
+      return `${u.protocol}//${u.host}${u.pathname === '/' ? '' : u.pathname}`.replace(/\/+$/, '');
+    };
+    if (input.publicUrl !== undefined) s.publicUrl = url(input.publicUrl);
+    if (input.addonUrl !== undefined) s.addonUrl = url(input.addonUrl);
+    if (input.defaultPort !== undefined) s.defaultPort = this.port(input.defaultPort);
+    if (input.ipv6Count !== undefined) s.ipv6Count = Math.min(5000, Math.max(0, Math.round(Number(input.ipv6Count) || 0)));
+    if (input.offlineAfterSec !== undefined) s.offlineAfterSec = Math.min(600, Math.max(15, Math.round(Number(input.offlineAfterSec) || 30)));
+    for (const k of ['rotationLines', 'restrictToPanel', 'autoUpdate', 'v6FallbackV4'] as const) if (input[k] !== undefined) s[k] = !!input[k];
+    if (input.extraAllowedIps !== undefined) {
+      const ips = String(input.extraAllowedIps).split(/[\s,;]+/).filter(Boolean);
+      const bad = ips.find((ip) => !net.isIP(ip));
+      if (bad) throw new BadRequestException(`IP invalide : ${bad}`);
+      s.extraAllowedIps = ips.join('\n');
+    }
+    this.store.data.settings = s;
+    // Toute la configuration poussée aux nodes peut dépendre des réglages (IP autorisées, repli IPv4…).
+    for (const n of Object.values(this.store.data.nodes)) n.configVersion += 1;
+    this.store.persist();
+    return s;
+  }
+
+  private port(v: unknown): number {
+    const p = Math.round(Number(v));
+    if (!Number.isInteger(p) || p < 1024 || p > 65535) throw new BadRequestException('Port entre 1024 et 65535');
+    return p;
+  }
+
+  // ───────────────────────────── nodes ─────────────────────────────
+
+  get(id: string): NodeRec {
+    const n = this.store.data.nodes[id];
+    if (!n) throw new NotFoundException('Node introuvable');
+    return n;
+  }
+
+  status(n: NodeRec): 'pending' | 'online' | 'offline' {
+    if (!n.enrolled) return 'pending';
+    return n.lastSeen && Date.now() - n.lastSeen < this.settings.offlineAfterSec * 1000 ? 'online' : 'offline';
+  }
+
+  /** Vue publique (admin) d'une node : jamais le secret ni l'empreinte du jeton. */
+  view(n: NodeRec, detail = false) {
+    const lines = this.lines(n);
+    return {
+      id: n.id,
+      name: n.name,
+      createdAt: n.createdAt,
+      status: this.status(n),
+      enrolled: n.enrolled,
+      installPending: !!n.install && n.install.expiresAt > Date.now(),
+      installExpiresAt: n.install?.expiresAt ?? null,
+      host: n.host,
+      effectiveHost: n.host || n.net?.publicIpv4 || null,
+      port: n.port,
+      user: n.user,
+      pass: n.pass,
+      enabled: n.enabled,
+      ipv4Extra: n.ipv4Extra,
+      ipv6Enabled: n.ipv6Enabled,
+      ipv6Prefix: n.ipv6Prefix,
+      ipv6Count: n.ipv6Count,
+      rotationLines: n.rotationLines,
+      category: n.category,
+      color: n.color,
+      lastSeen: n.lastSeen,
+      version: n.version,
+      latestVersion: this.agentVersion,
+      updateAvailable: !!n.version && n.version !== this.agentVersion,
+      stats: n.stats,
+      net: n.net,
+      hostInfo: n.hostInfo,
+      country: n.country,
+      ipCount: { v4: lines.filter((l) => net.isIPv4(l.egress) && !l.rotate).length, v6: lines.filter((l) => net.isIPv6(l.egress) && !l.rotate).length },
+      sync: n.sync ? { at: n.sync.at, ok: n.sync.ok, total: n.sync.total, message: n.sync.message } : null,
+      results: n.results.slice(-10),
+      pendingCommands: n.commands.map((c) => c.action),
+      ...(detail
+        ? {
+            history: n.history,
+            logs: n.logs.slice(-200),
+            lines: lines.slice(0, 5000).map((l) => ({ egress: l.egress, username: l.username, rotate: !!l.rotate })),
+          }
+        : {}),
+    };
+  }
+
+  list() {
+    return Object.values(this.store.data.nodes)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .map((n) => this.view(n));
+  }
+
+  private newInstall(n: NodeRec) {
+    const t = token();
+    n.install = { hash: sha(t), expiresAt: Date.now() + INSTALL_TTL_MS };
+    return t;
+  }
+
+  installCommand(t: string) {
+    const base = this.agentBase();
+    if (!base) throw new BadRequestException("Renseignez d'abord l'URL publique du panel : Paramètres → Extensions → Nodes.");
+    return `curl -fsSL "${base}/api/agent/install.sh?t=${t}" | sudo bash`;
+  }
+
+  create(input: { name?: string; host?: string; port?: number; ipv4Extra?: string; ipv6Prefix?: string; ipv6Count?: number; ipv6Enabled?: boolean; color?: string }) {
+    if (!this.agentBase()) throw new BadRequestException("Renseignez d'abord l'URL publique du panel : Paramètres → Extensions → Nodes.");
+    if (Object.keys(this.store.data.nodes).length >= 200) throw new BadRequestException('200 nodes au maximum.');
+    const id = randomBytes(8).toString('hex');
+    const s = this.settings;
+    const n: NodeRec = {
+      id,
+      name: this.cleanName(input.name) || `Node ${Object.keys(this.store.data.nodes).length + 1}`,
+      createdAt: new Date().toISOString(),
+      enrolled: false,
+      secretHash: null,
+      install: null,
+      host: '',
+      port: s.defaultPort,
+      user: `n${randomBytes(4).toString('hex')}`,
+      pass: token(18),
+      enabled: true,
+      ipv4Extra: [],
+      ipv6Enabled: true,
+      ipv6Prefix: '',
+      ipv6Count: s.ipv6Count,
+      ipv6List: [],
+      ipv6ListPrefix: null,
+      rotationLines: s.rotationLines,
+      configVersion: 1,
+      category: null,
+      color: /^#[0-9a-f]{6}$/i.test(String(input.color ?? '')) ? String(input.color) : '#0ea5e9',
+      lastSeen: null,
+      version: null,
+      stats: null,
+      net: null,
+      hostInfo: null,
+      country: null,
+      history: [],
+      logs: [],
+      commands: [],
+      results: [],
+      sync: null,
+      lastUpdateAt: null,
+    };
+    this.applyEdit(n, input);
+    const t = this.newInstall(n);
+    this.store.data.nodes[id] = n;
+    this.store.persist();
+    return { node: this.view(n), command: this.installCommand(t), expiresAt: n.install!.expiresAt };
+  }
+
+  /** Nouvelle commande d'installation (première installation, ou réinstallation : l'ancien secret cesse alors de fonctionner). */
+  reinstall(id: string) {
+    const n = this.get(id);
+    const t = this.newInstall(n);
+    this.store.persist();
+    return { command: this.installCommand(t), expiresAt: n.install!.expiresAt };
+  }
+
+  private cleanName(v: unknown) {
+    return String(v ?? '').replace(/[^\p{L}\p{N} ._()\-#]/gu, '').trim().slice(0, 50);
+  }
+
+  private applyEdit(n: NodeRec, input: any) {
+    if (input.name !== undefined) n.name = this.cleanName(input.name) || n.name;
+    if (input.host !== undefined) {
+      const h = String(input.host ?? '').trim().toLowerCase();
+      if (h && !net.isIP(h) && !/^(?=.{1,253}$)([a-z0-9-]{1,63}\.)+[a-z]{2,63}$/.test(h)) throw new BadRequestException('Hôte invalide (IP ou nom de domaine)');
+      n.host = h;
+    }
+    if (input.port !== undefined) n.port = this.port(input.port);
+    if (input.ipv4Extra !== undefined) {
+      const ips = (Array.isArray(input.ipv4Extra) ? input.ipv4Extra : String(input.ipv4Extra).split(/[\s,;]+/)).map((x: string) => String(x).trim()).filter(Boolean);
+      const bad = ips.find((ip: string) => !isPublic4(ip));
+      if (bad) throw new BadRequestException(`IPv4 publique invalide : ${bad}`);
+      n.ipv4Extra = [...new Set<string>(ips)].slice(0, 1024);
+    }
+    if (input.ipv6Prefix !== undefined) {
+      const raw = String(input.ipv6Prefix ?? '').trim();
+      if (raw && !normalizePrefix(raw)) throw new BadRequestException('Préfixe IPv6 invalide (ex. 2a01:4f8:1:2::/64)');
+      n.ipv6Prefix = raw ? `${normalizePrefix(raw)}::/64` : '';
+    }
+    if (input.ipv6Count !== undefined) n.ipv6Count = Math.min(5000, Math.max(0, Math.round(Number(input.ipv6Count) || 0)));
+    if (input.ipv6Enabled !== undefined) n.ipv6Enabled = !!input.ipv6Enabled;
+    if (input.rotationLines !== undefined) n.rotationLines = !!input.rotationLines;
+    if (input.enabled !== undefined) n.enabled = !!input.enabled;
+    if (input.color !== undefined && /^#[0-9a-f]{6}$/i.test(String(input.color))) n.color = String(input.color);
+    this.ensureV6List(n);
+  }
+
+  update(id: string, input: any) {
+    const n = this.get(id);
+    this.applyEdit(n, input);
+    n.configVersion += 1;
+    this.store.persist();
+    void this.syncNode(n);
+    return this.view(n);
+  }
+
+  /** Liste d'adresses IPv6 (une ligne du pool par adresse) : regénérée si le préfixe ou le nombre change. */
+  private ensureV6List(n: NodeRec, force = false) {
+    const prefix = normalizePrefix(n.ipv6Prefix) ?? n.net?.v6prefix ?? null;
+    if (!prefix || !n.ipv6Enabled) {
+      if (n.ipv6List.length) {
+        n.ipv6List = [];
+        n.ipv6ListPrefix = null;
+        n.configVersion += 1;
+      }
+      return;
+    }
+    if (!force && n.ipv6ListPrefix === prefix && n.ipv6List.length === n.ipv6Count) return;
+    const keep = force || n.ipv6ListPrefix !== prefix ? [] : n.ipv6List.slice(0, n.ipv6Count);
+    const set = new Set(keep);
+    while (set.size < n.ipv6Count) set.add(randomInPrefix(prefix));
+    n.ipv6List = [...set];
+    n.ipv6ListPrefix = prefix;
+    n.configVersion += 1;
+  }
+
+  action(id: string, action: string) {
+    const n = this.get(id);
+    if (action === 'regenerate-ipv6') {
+      this.ensureV6List(n, true);
+      this.store.persist();
+      void this.syncNode(n);
+      return { queued: false, message: `${n.ipv6List.length} adresses IPv6 régénérées` };
+    }
+    if (action === 'rotate-credentials') {
+      n.pass = token(18);
+      n.configVersion += 1;
+      this.store.persist();
+      void this.syncNode(n);
+      return { queued: false, message: 'Nouveau mot de passe du proxy appliqué' };
+    }
+    if (action === 'start' || action === 'stop') {
+      n.enabled = action === 'start';
+      n.configVersion += 1;
+      this.store.persist();
+      void this.syncNode(n);
+      return { queued: false, message: n.enabled ? 'Proxy démarré' : 'Proxy arrêté' };
+    }
+    if (!(ACTIONS as readonly string[]).includes(action)) throw new BadRequestException('Action inconnue');
+    if (!n.enrolled) throw new BadRequestException("La node n'est pas encore installée.");
+    if (n.commands.some((c) => c.action === action)) return { queued: true, message: 'Déjà en attente' };
+    n.commands.push({ id: randomBytes(6).toString('hex'), action, at: Date.now() });
+    if (action === 'update') n.lastUpdateAt = Date.now();
+    this.store.persist();
+    return { queued: true, message: this.status(n) === 'online' ? 'Envoyée à la node' : 'Sera envoyée dès que la node sera en ligne' };
+  }
+
+  async remove(id: string, opts: { uninstall: boolean; deleteCategory: boolean }) {
+    const n = this.get(id);
+    if (opts.uninstall && n.enrolled && this.status(n) === 'online') {
+      // La node reçoit l'ordre de désinstallation à son prochain battement ; la fiche est retirée ensuite.
+      n.commands.push({ id: randomBytes(6).toString('hex'), action: 'uninstall', at: Date.now() });
+      (n as any).removeAfterUninstall = { deleteCategory: opts.deleteCategory };
+      this.store.persist();
+      return { pending: true };
+    }
+    await this.finalizeRemoval(n, opts.deleteCategory);
+    return { pending: false };
+  }
+
+  private async finalizeRemoval(n: NodeRec, deleteCategory: boolean) {
+    try {
+      await this.panel.remove(n.id, n.category, deleteCategory);
+    } catch (e: any) {
+      this.logger.warn(`Retrait des IP de la node ${n.name} dans le panel : ${e.message}`);
+    }
+    delete this.store.data.nodes[n.id];
+    this.store.persist();
+  }
+
+  async createCategory(id: string) {
+    const n = this.get(id);
+    if (n.category) {
+      const pools = await this.panel.pools().catch(() => null);
+      if (!pools || pools.includes(n.category)) throw new BadRequestException(`Catégorie déjà créée : ${n.category}`);
+    }
+    n.category = await this.panel.createCategory(n.id, n.name, n.color);
+    n.sync = null;
+    this.store.persist();
+    await this.syncNode(n);
+    return this.view(n);
+  }
+
+  // ───────────────────────────── lignes du pool ─────────────────────────────
+
+  /** Lignes de la node pour le pool du panel : une par IPv4, une par IPv6 listée, + lignes rotatives. */
+  lines(n: NodeRec): (SyncLine & { username: string; rotate?: boolean })[] {
+    const host = n.host || n.net?.publicIpv4;
+    if (!host || !n.net) return [];
+    const make = (username: string, egress: string, rotate = false) => ({
+      url: `http://${encodeURIComponent(username)}:${encodeURIComponent(n.pass)}@${host}:${n.port}`,
+      host,
+      port: n.port,
+      egress,
+      country: n.country,
+      username,
+      rotate,
+    });
+    const out: (SyncLine & { username: string; rotate?: boolean })[] = [];
+    const v4 = [...new Set([...(n.net.ipv4 ?? []), ...n.ipv4Extra])];
+    for (const ip of v4) out.push(make(`${n.user}-ip-${ip}`, isPublic4(ip) ? ip : n.net.publicIpv4 || ip));
+    const v6ok = n.ipv6Enabled && (n.net.v6mode === 'routed' || n.net.v6mode === 'ndp');
+    if (v6ok) for (const ip of n.ipv6List) out.push(make(`${n.user}-ip-${ip.replace(/:/g, '_')}`, ip));
+    if (n.rotationLines) {
+      if (v4.length > 1) out.push(make(`${n.user}-v4`, n.net.publicIpv4 || v4[0], true));
+      if (v6ok && n.ipv6List.length) out.push(make(`${n.user}-v6`, n.net.publicIpv6 || n.ipv6List[0], true));
+    }
+    return out;
+  }
+
+  /** Envoie au panel les lignes de la node (si elle a une catégorie). Une seule synchronisation à la fois par node. */
+  async syncNode(n: NodeRec, force = false): Promise<void> {
+    if (!n.category || this.syncing.has(n.id)) return;
+    const online = this.status(n) === 'online' && n.enabled && !!n.stats?.proxy;
+    const lines = this.lines(n);
+    const sig = createHash('sha1').update(JSON.stringify([n.category, online, lines.map((l) => l.url)])).digest('hex');
+    if (!force && n.sync?.ok && n.sync.sig === sig) return;
+    this.syncing.add(n.id);
+    try {
+      const r = await this.panel.sync(n.id, n.category, online, lines);
+      if (r.poolMissing) {
+        this.logger.warn(`Catégorie « ${n.category} » supprimée dans le panel : la node ${n.name} n'a plus de catégorie.`);
+        n.category = null;
+        n.sync = { at: Date.now(), ok: false, total: 0, message: 'Catégorie supprimée dans le panel', sig: '' };
+      } else {
+        n.sync = { at: Date.now(), ok: true, total: lines.length, message: online ? `${lines.length} IP actives` : `${lines.length} IP (node hors ligne)`, sig };
+      }
+    } catch (e: any) {
+      n.sync = { at: Date.now(), ok: false, total: lines.length, message: String(e.message).slice(0, 200), sig: '' };
+      this.logger.warn(`Synchronisation de ${n.name} : ${e.message}`);
+    } finally {
+      this.syncing.delete(n.id);
+      this.store.persist();
+    }
+  }
+
+  // ───────────────────────────── agent ─────────────────────────────
+
+  /** Node du jeton d'installation (valide, non expiré, non utilisé), ou null. */
+  byInstallToken(t: string): NodeRec | null {
+    if (!t || t.length > 100) return null;
+    const h = sha(t);
+    for (const n of Object.values(this.store.data.nodes)) {
+      if (n.install && n.install.expiresAt > Date.now() && eq(n.install.hash, h)) return n;
+    }
+    return null;
+  }
+
+  bySecret(secret: string): NodeRec | null {
+    if (!secret || secret.length > 200) return null;
+    const h = sha(secret);
+    for (const n of Object.values(this.store.data.nodes)) if (n.secretHash && eq(n.secretHash, h)) return n;
+    return null;
+  }
+
+  agentFile(name: string): Buffer {
+    if (!(AGENT_FILES as readonly string[]).includes(name)) throw new NotFoundException();
+    return fs.readFileSync(path.join(agentDir(), name));
+  }
+
+  installScript(t: string, n: NodeRec): string {
+    const base = this.agentBase()!;
+    return `#!/bin/bash
+# UHQ Panel OS — installation de la node « ${n.name.replace(/[^\w .()#-]/g, '')} » (jeton à usage unique, valable 2 h).
+set -euo pipefail
+BASE='${base}'
+TOKEN='${t}'
+PORT='${n.port}'
+DIR=/opt/uhq-node
+if [ "$(id -u)" != "0" ]; then echo "Lancez ce script en root (sudo)."; exit 1; fi
+echo "==> UHQ Node : installation"
+if ! command -v docker >/dev/null 2>&1; then
+  echo "==> Installation de Docker…"
+  curl -fsSL https://get.docker.com | sh
+fi
+systemctl enable --now docker >/dev/null 2>&1 || true
+mkdir -p "$DIR/build"
+chmod 700 "$DIR"
+for f in ${AGENT_FILES.join(' ')}; do
+  curl -fsSL "$BASE/api/agent/files/$f?t=$TOKEN" -o "$DIR/build/$f"
+done
+( umask 077; printf '{"base":"%s","token":"%s"}' "$BASE" "$TOKEN" > "$DIR/enroll.json" )
+echo "==> Construction et démarrage de l'agent (Docker)…"
+BUILD_DIR="$DIR/build" HOST_DATA="$DIR" sh "$DIR/build/update.sh"
+if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then ufw allow "$PORT"/tcp >/dev/null && echo "==> Pare-feu (ufw) : port $PORT ouvert."; fi
+if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then firewall-cmd --permanent --add-port="$PORT"/tcp >/dev/null && firewall-cmd --reload >/dev/null && echo "==> Pare-feu (firewalld) : port $PORT ouvert."; fi
+echo ""
+echo "✅ Node installée. Elle apparaît en ligne dans le panel d'ici quelques secondes."
+echo "   Pensez à ouvrir le port TCP $PORT dans le pare-feu de votre hébergeur s'il en a un."
+`;
+  }
+
+  enroll(t: string, info: any): { nodeId: string; secret: string } | null {
+    const n = this.byInstallToken(t);
+    if (!n) return null;
+    const secret = token(32);
+    n.secretHash = sha(secret);
+    n.install = null; // usage unique
+    n.enrolled = true;
+    n.lastSeen = Date.now();
+    n.version = String(info?.version ?? '').slice(0, 20) || null;
+    n.hostInfo = { hostname: String(info?.hostname ?? '').slice(0, 100) };
+    n.configVersion += 1;
+    n.commands = [];
+    this.store.persist();
+    this.logger.log(`Node « ${n.name} » inscrite (${n.hostInfo.hostname}).`);
+    return { nodeId: n.id, secret };
+  }
+
+  /** Configuration poussée à l'agent. */
+  private agentConfig(n: NodeRec) {
+    const s = this.settings;
+    const allow = s.restrictToPanel ? [...new Set([...this.panelIps, ...s.extraAllowedIps.split(/\s+/).filter(Boolean)])] : [];
+    return {
+      version: n.configVersion,
+      enabled: n.enabled,
+      port: n.port,
+      user: n.user,
+      pass: n.pass,
+      allowIps: allow,
+      ipv4Extra: n.ipv4Extra,
+      ipv6Enabled: n.ipv6Enabled,
+      ipv6Prefix: n.ipv6Prefix,
+      ipv6List: n.ipv6List,
+      v6FallbackV4: s.v6FallbackV4,
+    };
+  }
+
+  heartbeat(n: NodeRec, body: any) {
+    const wasOnline = this.status(n) === 'online';
+    n.lastSeen = Date.now();
+    n.version = String(body?.version ?? '').slice(0, 20) || n.version;
+    const st = body?.stats ?? {};
+    const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+    const stats: NodeStats = {
+      cpu: typeof st.cpu === 'number' ? st.cpu : null,
+      cpus: num(st.cpus),
+      load: Array.isArray(st.load) ? st.load.slice(0, 3).map(num) : [],
+      mem: st.mem && typeof st.mem === 'object' ? { total: num(st.mem.total), used: num(st.mem.used) } : null,
+      disk: st.disk && typeof st.disk === 'object' ? { total: num(st.disk.total), used: num(st.disk.used) } : null,
+      uptime: num(st.uptime),
+      conns: num(st.conns),
+      total: num(st.total),
+      rx: num(st.rx),
+      tx: num(st.tx),
+      refused: num(st.refused),
+      errors: num(st.errors),
+      proxy: !!st.proxy,
+    };
+    n.stats = stats;
+    const nt = body?.net ?? {};
+    const prevPrefix = n.net?.v6prefix;
+    const prevMode = n.net?.v6mode;
+    const net4 = Array.isArray(nt.ipv4) ? nt.ipv4.filter((x: unknown) => net.isIPv4(String(x))).slice(0, 1024).map(String) : [];
+    const v6mode = ['routed', 'ndp', 'failed', 'none'].includes(nt.v6mode) ? nt.v6mode : 'none';
+    n.net = {
+      ipv4: net4,
+      publicIpv4: net.isIPv4(String(nt.publicIpv4 ?? '')) ? String(nt.publicIpv4) : null,
+      publicIpv6: net.isIPv6(String(nt.publicIpv6 ?? '')) ? String(nt.publicIpv6) : null,
+      v6prefix: normalizePrefix(String(nt.v6prefix ?? '')),
+      v6mode: v6mode as NodeNet['v6mode'],
+      v6listed: num(nt.v6listed),
+      iface: nt.iface ? String(nt.iface).slice(0, 30) : null,
+    };
+    const h = body?.host ?? {};
+    n.hostInfo = { hostname: String(h.hostname ?? '').slice(0, 100), os: h.os ? String(h.os).slice(0, 100) : null, kernel: String(h.kernel ?? '').slice(0, 60), arch: String(h.arch ?? '').slice(0, 20) };
+    if (prevPrefix !== n.net.v6prefix || prevMode !== n.net.v6mode) this.ensureV6List(n);
+    if (!n.country && n.net.publicIpv4) void this.panel.country(n.net.publicIpv4).then((c) => c && ((n.country = c), this.store.persist()));
+
+    // Historique : 1 point par minute.
+    const last = n.history[n.history.length - 1];
+    if (!last || Date.now() - last.t >= 60_000) {
+      n.history.push({ t: Date.now(), cpu: stats.cpu, mem: stats.mem ? Math.round((stats.mem.used / Math.max(1, stats.mem.total)) * 1000) / 10 : null, conns: stats.conns, rx: stats.rx, tx: stats.tx });
+      if (n.history.length > HISTORY_MAX) n.history.splice(0, n.history.length - HISTORY_MAX);
+    }
+    for (const l of Array.isArray(body?.logs) ? body.logs.slice(-50) : []) {
+      n.logs.push({ at: num(l?.at) || Date.now(), level: String(l?.level ?? 'info').slice(0, 10), msg: String(l?.msg ?? '').slice(0, 500) });
+    }
+    if (n.logs.length > 300) n.logs.splice(0, n.logs.length - 300);
+    for (const r of Array.isArray(body?.results) ? body.results.slice(0, 20) : []) {
+      // Résultat d'une commande envoyée : on complète son entrée (action connue côté addon).
+      const prev = n.results.find((x) => x.id === String(r?.id ?? ''));
+      const entry = prev ?? { id: String(r?.id ?? ''), action: '', ok: false, message: '', at: 0 };
+      entry.ok = !!r?.ok;
+      entry.message = String(r?.message ?? '').slice(0, 300);
+      entry.at = Date.now();
+      if (!prev) n.results.push(entry);
+      if ((n as any).removeAfterUninstall && r?.ok && entry.action === 'uninstall') {
+        const opts = (n as any).removeAfterUninstall;
+        setTimeout(() => void this.finalizeRemoval(n, !!opts.deleteCategory), 2000);
+      }
+    }
+    if (n.results.length > 30) n.results.splice(0, n.results.length - 30);
+
+    // Mise à jour automatique (au plus une tentative toutes les 15 min).
+    if (this.settings.autoUpdate && n.version && n.version !== this.agentVersion && !n.commands.some((c) => c.action === 'update') && (!n.lastUpdateAt || Date.now() - n.lastUpdateAt > 15 * 60_000)) {
+      n.commands.push({ id: randomBytes(6).toString('hex'), action: 'update', at: Date.now() });
+      n.lastUpdateAt = Date.now();
+      this.logger.log(`Mise à jour automatique de la node ${n.name} (${n.version} → ${this.agentVersion}).`);
+    }
+
+    const commands = n.commands.splice(0).map((c) => ({ id: c.id, action: c.action }));
+    for (const c of commands) n.results.push({ id: c.id, action: c.action, ok: true, message: 'envoyée', at: Date.now() });
+    const agentVer = Number(body?.configVersion ?? 0);
+    this.store.persist();
+    if (!wasOnline) this.logger.log(`Node « ${n.name} » en ligne.`);
+    void this.syncNode(n);
+    return { config: agentVer !== n.configVersion ? this.agentConfig(n) : null, commands };
+  }
+
+  // ───────────────────────────── supervision ─────────────────────────────
+
+  private async refreshPanelIps() {
+    const ips = await this.panel.publicIps();
+    if (ips.length && JSON.stringify(ips) !== JSON.stringify(this.panelIps)) {
+      this.panelIps = ips;
+      for (const n of Object.values(this.store.data.nodes)) n.configVersion += 1;
+      this.logger.log(`IP publiques du panel : ${ips.join(', ')}`);
+    }
+    this.panelIpsAt = Date.now();
+  }
+
+  private async tick() {
+    if (Date.now() - this.panelIpsAt > 3600_000 || (!this.panelIps.length && Date.now() - this.panelIpsAt > 60_000)) await this.refreshPanelIps();
+    // Catégories supprimées à la main dans le panel (toutes les 5 min).
+    if (Date.now() - this.poolsCheckAt > 300_000) {
+      this.poolsCheckAt = Date.now();
+      const pools = await this.panel.pools().catch(() => null);
+      if (pools) for (const n of Object.values(this.store.data.nodes)) if (n.category && !pools.includes(n.category)) {
+        n.category = null;
+        n.sync = { at: Date.now(), ok: false, total: 0, message: 'Catégorie supprimée dans le panel', sig: '' };
+        this.store.persist();
+      }
+    }
+    // Passage hors ligne : les IP de la node ne sont plus choisies par le moteur.
+    for (const n of Object.values(this.store.data.nodes)) {
+      if (n.install && n.install.expiresAt < Date.now() - 86_400_000) n.install = null;
+      void this.syncNode(n);
+    }
+  }
+
+  // ───────────────────────────── sauvegarde ─────────────────────────────
+
+  defaults() {
+    return DEFAULT_SETTINGS;
+  }
+}

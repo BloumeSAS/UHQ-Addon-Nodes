@@ -1,0 +1,15 @@
+node_modules/
+dist/
+*.log
+.env
+data/
+*-data.json
+out/
+data-test.json*
+out/
+data-test.json*
+web/public/sdk.js
+
+# Harmonisé avec les autres addons officiels (dépendances, builds, données locales, pièces jointes, secrets)
+.env.local
+*-data.json*

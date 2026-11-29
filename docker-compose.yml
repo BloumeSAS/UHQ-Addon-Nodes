@@ -1,0 +1,30 @@
+# ─── Développement local ──────────────────────────────────────────────────────
+# Lance l'addon nodes précompilé (après npm run build dans api/ et web/)
+# Pour le hot-reload, préférer :
+#   cd api && npm run start:dev  (NestJS :3111)
+#   cd web && npm run dev        (Vite :5175)
+
+services:
+  nodes:
+    build: .
+    container_name: uhq-addon-nodes
+    restart: unless-stopped
+    ports:
+      - "3111:3111"
+    environment:
+      PORT:          3111
+      PANEL_URL:     http://host.docker.internal:8000
+      DB_PATH:       /app/data/nodes-data.json
+      NODE_ENV:      production
+      # PANEL_API_KEY: votre-clé-api-panel
+    volumes:
+      - nodes_data:/app/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3111/uhq-manifest.json"]
+      interval: 30s
+      timeout:  5s
+      retries:  3
+
+volumes:
+  nodes_data:
+    driver: local
