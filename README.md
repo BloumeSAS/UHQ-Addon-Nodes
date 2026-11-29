@@ -45,8 +45,8 @@ The agent connects **outbound** to the panel: no inbound management port to open
 ## Getting started
 
 1. Panel → **Extensions → Nodes → Enable** (bundled in the panel image).
-2. **Settings → Extensions → Nodes**: set the **public panel URL** (e.g. `https://panel.example.com`).
-3. **Nodes** page → **Add a node** → copy the command and paste it on the server over SSH.
+2. Open the **Nodes** page: the install command is shown right there (the panel address is detected automatically). Paste it on the server over SSH.
+3. The script checks the server first (root, architecture, disk, memory, panel reachability over IPv4 / IPv6, ports, public IPs), asks for the name and port, then installs everything.
 4. When the node is online, click **Create the category**: its IPs appear in **Proxy pool**. Assign the category to proxy accounts.
 
 ## Self-hosting (separate deployment)

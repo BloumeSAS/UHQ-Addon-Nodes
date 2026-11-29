@@ -46,7 +46,7 @@ export interface NodeView {
   logs?: { at: number; level: string; msg: string }[];
   lines?: { egress: string; username: string; rotate: boolean }[];
 }
-interface ListResp { nodes: NodeView[]; agentVersion: string; configured: boolean }
+interface ListResp { nodes: NodeView[]; agentVersion: string; configured: boolean; join: { command: string; expiresAt: number } | null }
 
 const fmtBytes = (b: number) => {
   if (!b) return '0 o';
@@ -93,7 +93,6 @@ export default function Nodes() {
   const { token, role } = useAddon();
   const t = useT();
   const q = useFetch<ListResp>(token && role === 'ADMIN' ? 'nodes' : null);
-  const [adding, setAdding] = useState(false);
   const [install, setInstall] = useState<{ nodeId: string; command: string; expiresAt: number; port: number; reinstall?: boolean } | null>(null);
   const [detail, setDetail] = useState<string | null>(null);
 
@@ -106,7 +105,7 @@ export default function Nodes() {
   if (role !== 'ADMIN') return <div className="page"><Empty icon="ban" title={t('noAdmin')} text={t('noAdminText')} /></div>;
   if (q.loading && !q.data) return <div className="page"><PageSkeleton /></div>;
   if (q.error && !q.data) return <div className="page"><ErrorBox message={q.error} onRetry={q.reload} /></div>;
-  const { nodes, configured } = q.data!;
+  const { nodes, configured, join } = q.data!;
   const online = nodes.filter((n) => n.status === 'online');
   const ips = online.reduce((s, n) => s + n.ipCount.v4 + n.ipCount.v6, 0);
 
@@ -114,9 +113,8 @@ export default function Nodes() {
     <div className="page stack">
       <div className="page-head">
         <div><h1 className="page-title">{t('title')}</h1><p className="page-sub">{t('sub')}</p></div>
-        <button className="btn btn-primary" disabled={!configured} onClick={() => setAdding(true)}><Icon name="plus" size={15} />{t('add')}</button>
       </div>
-      {!configured ? <Notice tone="warn" icon="settings">{t('notConfigured')}</Notice> : <Notice tone="info" icon="settings">{t('settingsHint')}</Notice>}
+      {!configured ? <Notice tone="warn" icon="settings">{t('notConfigured')}</Notice> : join && <JoinCard join={join} onRenewed={q.reload} />}
       {nodes.length > 0 && (
         <div className="stat-grid">
           <Stat label={t('stNodes')} value={`${online.length} / ${nodes.length}`} tone={online.length === nodes.length ? 'good' : 'warn'} />
@@ -126,7 +124,7 @@ export default function Nodes() {
         </div>
       )}
       {nodes.length === 0 ? (
-        <Card><Empty icon="server" title={t('emptyTitle')} text={t('emptyText')} action={configured ? <button className="btn btn-primary" onClick={() => setAdding(true)}><Icon name="plus" size={15} />{t('add')}</button> : undefined} /></Card>
+        <Card><Empty icon="server" title={t('emptyTitle')} text={t('emptyText')} /></Card>
       ) : (
         <div className="node-grid">
           {nodes.map((n) => (
@@ -134,7 +132,6 @@ export default function Nodes() {
           ))}
         </div>
       )}
-      {adding && <AddDialog onClose={() => setAdding(false)} onCreated={(r) => { setAdding(false); setInstall(r); q.reload(); }} />}
       {install && <InstallDialog info={install} node={nodes.find((n) => n.id === install.nodeId)} onClose={() => setInstall(null)} />}
       {detail && <DetailDrawer id={detail} onClose={() => setDetail(null)} onChanged={q.reload} />}
     </div>
@@ -279,38 +276,27 @@ function NodeCard({ n, onChanged, onDetail, onInstall }: { n: NodeView; onChange
   );
 }
 
-function AddDialog({ onClose, onCreated }: { onClose: () => void; onCreated: (r: { nodeId: string; command: string; expiresAt: number; port: number }) => void }) {
+/** Ajout d'une node : la commande est affichée directement ; le script fait le reste sur le serveur (vérifications, questions, installation). */
+function JoinCard({ join, onRenewed }: { join: { command: string; expiresAt: number }; onRenewed: () => void }) {
   const t = useT();
+  const { lang } = useAddon();
   const api = useApi();
-  const [f, setF] = useState({ name: '', port: '', ipv6Count: '', ipv4Extra: '', ipv6Prefix: '', ipv6Enabled: true });
-  const [busy, setBusy] = useState(false);
-  const submit = async () => {
-    setBusy(true);
+  const renew = async () => {
     try {
-      const body: any = { name: f.name, ipv4Extra: f.ipv4Extra, ipv6Prefix: f.ipv6Prefix, ipv6Enabled: f.ipv6Enabled };
-      if (f.port) body.port = Number(f.port);
-      if (f.ipv6Count) body.ipv6Count = Number(f.ipv6Count);
-      const r = await api.post<{ node: NodeView; command: string; expiresAt: number }>('nodes', body);
-      onCreated({ nodeId: r.node.id, command: r.command, expiresAt: r.expiresAt, port: r.node.port });
+      await api.post('nodes/join/renew');
+      onRenewed();
     } catch (e: any) {
       toast.error(e.message);
-    } finally {
-      setBusy(false);
     }
   };
   return (
-    <Modal title={t('addTitle')} onClose={onClose} busy={busy} footer={<><button className="btn btn-outline" onClick={onClose}>{t('ui.cancel')}</button><button className="btn btn-primary" onClick={submit} disabled={busy}>{t('create')}</button></>}>
-      <div className="stack">
-        <Field label={t('name')}><input className="input" value={f.name} maxLength={50} placeholder={t('namePh')} onChange={(e) => setF({ ...f, name: e.target.value })} autoFocus /></Field>
-        <div className="form-grid">
-          <Field label={t('port')} hint={t('portHint')}><input className="input" type="number" min={1024} max={65535} placeholder="28900" value={f.port} onChange={(e) => setF({ ...f, port: e.target.value })} /></Field>
-          <Field label={t('ipv6Count')} hint={t('ipv6CountHint')}><input className="input" type="number" min={0} max={5000} placeholder="256" value={f.ipv6Count} onChange={(e) => setF({ ...f, ipv6Count: e.target.value })} /></Field>
-        </div>
-        <Switch checked={f.ipv6Enabled} onChange={(v) => setF({ ...f, ipv6Enabled: v })} label={t('ipv6Enabled')} />
-        <Field label={t('ipv6Prefix')} hint={t('ipv6PrefixHint')}><input className="input mono" value={f.ipv6Prefix} placeholder="2a01:4f8:1:2::/64" onChange={(e) => setF({ ...f, ipv6Prefix: e.target.value })} /></Field>
-        <Field label={t('ipv4Extra')} hint={t('ipv4ExtraHint')}><textarea className="input mono" rows={3} value={f.ipv4Extra} onChange={(e) => setF({ ...f, ipv4Extra: e.target.value })} /></Field>
+    <Card title={<span className="row gap-2"><Icon name="plus" size={15} />{t('add')}</span>} right={<button className="btn btn-ghost btn-sm" onClick={renew} title={t('joinRenew')}><Icon name="refresh" size={13} />{t('joinRenew')}</button>}>
+      <div className="stack-sm">
+        <p className="text-sm text-muted">{t('joinText')}</p>
+        <div className="cred"><code>{join.command}</code><CopyButton text={join.command} /></div>
+        <p className="text-xs text-muted">{t('joinExpires', { time: fmtDateTime(new Date(join.expiresAt).toISOString(), lang) })} {t('joinSteps')}</p>
       </div>
-    </Modal>
+    </Card>
   );
 }
 

@@ -8,6 +8,9 @@ export interface NodesSettings {
   publicUrl: string;
   /** URL publique de l'addon si déployé SÉPARÉMENT (sinon `publicUrl` + /addon-proxy/nodes). */
   addonUrl: string;
+  /** Détectées automatiquement depuis le navigateur d'un administrateur (prioritaires seulement si les champs ci-dessus sont vides). */
+  autoPublicUrl: string;
+  autoAddonUrl: string;
   /** Port du proxy sur les nouvelles nodes. */
   defaultPort: number;
   /** Nombre d'adresses IPv6 listées (une ligne par adresse dans le pool) pour les nouvelles nodes. */
@@ -28,6 +31,8 @@ export interface NodesSettings {
 export const DEFAULT_SETTINGS: NodesSettings = {
   publicUrl: '',
   addonUrl: '',
+  autoPublicUrl: '',
+  autoAddonUrl: '',
   defaultPort: 28900,
   ipv6Count: 256,
   rotationLines: true,
@@ -122,6 +127,8 @@ export interface NodeRec {
 interface StoreData {
   settings: NodesSettings;
   nodes: Record<string, NodeRec>;
+  /** Commande d'installation « générique » de la page Nodes (usage unique, 2 h) : la node est créée à son inscription. */
+  join?: { token: string; expiresAt: number } | null;
 }
 
 /** Persistance JSON atomique (fichier 0600), mise de côté d'un fichier illisible — même mécanique que les autres addons. */
@@ -142,7 +149,7 @@ export class StoreService implements OnModuleInit {
     try {
       if (fs.existsSync(this.dbPath)) {
         const p = JSON.parse(fs.readFileSync(this.dbPath, 'utf8'));
-        this.data = { settings: { ...DEFAULT_SETTINGS, ...(p?.settings ?? {}) }, nodes: p?.nodes && typeof p.nodes === 'object' ? p.nodes : {} };
+        this.data = { settings: { ...DEFAULT_SETTINGS, ...(p?.settings ?? {}) }, nodes: p?.nodes && typeof p.nodes === 'object' ? p.nodes : {}, join: p?.join ?? null };
         this.logger.log(`Données chargées depuis ${this.dbPath}`);
       } else {
         this.persistNow();

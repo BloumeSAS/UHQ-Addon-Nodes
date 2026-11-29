@@ -8,7 +8,7 @@
  *  - Sert un proxy HTTP (CONNECT + requêtes absolues) authentifié, limité aux IP du panel, qui SORT par l'IP demandée.
  * Aucune dépendance npm : Node.js seul.
  */
-const AGENT_VERSION = '1.1.0';
+const AGENT_VERSION = '1.2.0';
 
 const fs = require('fs');
 const os = require('os');
@@ -779,6 +779,9 @@ async function enroll() {
     ipv6: scan.v6.map((a) => a.address),
     version: AGENT_VERSION,
     capabilities: capabilities(),
+    name: e.name,
+    port: e.port,
+    replaces: e.replaces || undefined,
   });
   if (!r || !r.nodeId || !r.secret) throw new Error('réponse d\'inscription invalide');
   state = { base: e.base, nodeId: r.nodeId, secret: r.secret };

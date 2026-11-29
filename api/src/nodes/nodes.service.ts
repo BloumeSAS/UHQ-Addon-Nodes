@@ -110,10 +110,41 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
   /** Adresse que les nodes appellent (script d'installation, battements). */
   agentBase(): string | null {
     const s = this.settings;
-    const addon = s.addonUrl.trim().replace(/\/+$/, '');
+    const addon = (s.addonUrl || s.autoAddonUrl || '').trim().replace(/\/+$/, '');
     if (addon) return addon;
-    const pub = s.publicUrl.trim().replace(/\/+$/, '');
+    const pub = (s.publicUrl || s.autoPublicUrl || '').trim().replace(/\/+$/, '');
     return pub ? `${pub}/addon-proxy/nodes` : null;
+  }
+
+  /** Addon embarqué dans le panel (relayé par /addon-proxy/nodes) : le panel le lance avec PANEL_URL sur l'adresse locale. */
+  get bundled(): boolean {
+    return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?/i.test(process.env.PANEL_URL ?? 'http://localhost:8000');
+  }
+
+  /**
+   * Détection automatique des URL publiques, depuis la requête d'un ADMINISTRATEUR authentifié (jamais d'un appel anonyme) :
+   * l'origine (Origin / Referer) de son navigateur est l'adresse publique du panel (embarqué) ou de l'addon (déploiement séparé).
+   */
+  observeOrigin(req: { headers: Record<string, unknown> }) {
+    let origin = '';
+    let path = '';
+    try {
+      const raw = String(req.headers['origin'] || req.headers['referer'] || '');
+      const u = new URL(raw);
+      if (u.protocol !== 'https:' && u.protocol !== 'http:') return;
+      origin = `${u.protocol}//${u.host}`;
+      path = u.pathname;
+    } catch {
+      return;
+    }
+    const s = this.settings;
+    const key = this.bundled || path.startsWith('/addon-proxy/') ? 'autoPublicUrl' : 'autoAddonUrl';
+    if (s[key] !== origin) {
+      s[key] = origin;
+      for (const n of Object.values(this.store.data.nodes)) n.configVersion += 1;
+      this.store.persist();
+      this.logger.log(`URL détectée automatiquement (${key === 'autoPublicUrl' ? 'panel' : 'addon'}) : ${origin}`);
+    }
   }
 
   // ───────────────────────────── réglages ─────────────────────────────
@@ -231,12 +262,39 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
 
   installCommand(t: string) {
     const base = this.agentBase();
-    if (!base) throw new BadRequestException("Renseignez d'abord l'URL publique du panel : Paramètres → Extensions → Nodes.");
+    if (!base) throw new BadRequestException("Adresse du panel inconnue : rechargez la page Nodes depuis le panel (détection automatique).");
     return `curl -fsSL "${base}/api/agent/install.sh?t=${t}" | sudo bash`;
   }
 
+  /** Commande d'installation de la page Nodes : usage unique, 2 h, renouvelée dès qu'une node l'a utilisée ou qu'elle expire. */
+  joinCommand(renew = false) {
+    const j = this.store.data.join;
+    if (renew || !j || j.expiresAt < Date.now() + 5 * 60_000) {
+      this.store.data.join = { token: token(), expiresAt: Date.now() + INSTALL_TTL_MS };
+      this.store.persist();
+    }
+    const cur = this.store.data.join!;
+    return { command: this.installCommand(cur.token), expiresAt: cur.expiresAt };
+  }
+
+  private isJoinToken(t: string): boolean {
+    const j = this.store.data.join;
+    return !!j && !!t && j.expiresAt > Date.now() && eq(sha(j.token), sha(t));
+  }
+
+  /** Jeton d'installation valide (commande de la page ou réinstallation d'une node précise). */
+  tokenValid(t: string): boolean {
+    return this.isJoinToken(t) || !!this.byInstallToken(t);
+  }
+
   create(input: { name?: string; host?: string; port?: number; ipv4Extra?: string; ipv6Prefix?: string; ipv6Count?: number; ipv6Enabled?: boolean; color?: string }) {
-    if (!this.agentBase()) throw new BadRequestException("Renseignez d'abord l'URL publique du panel : Paramètres → Extensions → Nodes.");
+    const n = this.newNode(input);
+    const t = this.newInstall(n);
+    this.store.persist();
+    return { node: this.view(n), command: this.installCommand(t), expiresAt: n.install!.expiresAt };
+  }
+
+  private newNode(input: { name?: string; host?: string; port?: number; ipv4Extra?: string; ipv6Prefix?: string; ipv6Count?: number; ipv6Enabled?: boolean; color?: string }): NodeRec {
     if (Object.keys(this.store.data.nodes).length >= 200) throw new BadRequestException('200 nodes au maximum.');
     const id = randomBytes(8).toString('hex');
     const s = this.settings;
@@ -276,10 +334,8 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
       lastUpdateAt: null,
     };
     this.applyEdit(n, input);
-    const t = this.newInstall(n);
     this.store.data.nodes[id] = n;
-    this.store.persist();
-    return { node: this.view(n), command: this.installCommand(t), expiresAt: n.install!.expiresAt };
+    return n;
   }
 
   /** Nouvelle commande d'installation (première installation, ou réinstallation : l'ancien secret cesse alors de fonctionner). */
@@ -496,41 +552,40 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
     return fs.readFileSync(path.join(agentDir(), name));
   }
 
-  installScript(t: string, n: NodeRec): string {
+  /** Script d'installation : variables (adresse, jeton, port et nom par défaut) + corps commun `install.sh` (vérifications, questions, installation). */
+  installScript(t: string): string {
     const base = this.agentBase()!;
-    return `#!/bin/bash
-# UHQ Panel OS — installation de la node « ${n.name.replace(/[^\w .()#-]/g, '')} » (jeton à usage unique, valable 2 h).
-set -euo pipefail
-BASE='${base}'
-TOKEN='${t}'
-PORT='${n.port}'
-DIR=/opt/uhq-node
-if [ "$(id -u)" != "0" ]; then echo "Lancez ce script en root (sudo)."; exit 1; fi
-echo "==> UHQ Node : installation"
-if ! command -v docker >/dev/null 2>&1; then
-  echo "==> Installation de Docker…"
-  curl -fsSL https://get.docker.com | sh
-fi
-systemctl enable --now docker >/dev/null 2>&1 || true
-mkdir -p "$DIR/build"
-chmod 700 "$DIR"
-for f in ${AGENT_FILES.join(' ')}; do
-  curl -fsSL "$BASE/api/agent/files/$f?t=$TOKEN" -o "$DIR/build/$f"
-done
-( umask 077; printf '{"base":"%s","token":"%s"}' "$BASE" "$TOKEN" > "$DIR/enroll.json" )
-echo "==> Construction et démarrage de l'agent (Docker)…"
-BUILD_DIR="$DIR/build" HOST_DATA="$DIR" sh "$DIR/build/update.sh"
-if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then ufw allow "$PORT"/tcp >/dev/null && echo "==> Pare-feu (ufw) : port $PORT ouvert."; fi
-if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then firewall-cmd --permanent --add-port="$PORT"/tcp >/dev/null && firewall-cmd --reload >/dev/null && echo "==> Pare-feu (firewalld) : port $PORT ouvert."; fi
-echo ""
-echo "✅ Node installée. Elle apparaît en ligne dans le panel d'ici quelques secondes."
-echo "   Pensez à ouvrir le port TCP $PORT dans le pare-feu de votre hébergeur s'il en a un."
-`;
+    const n = this.byInstallToken(t);
+    const q = (v: string) => `'${v.replace(/'/g, '')}'`;
+    return [
+      '#!/bin/bash',
+      `# UHQ Panel OS — installation d'une node (jeton à usage unique, valable 2 h). Agent ${this.agentVersion}.`,
+      `BASE=${q(base)}`,
+      `TOKEN=${q(t)}`,
+      `DEFAULT_PORT=${q(String(n?.port ?? this.settings.defaultPort))}`,
+      `DEFAULT_NAME=${q(n ? n.name.replace(/[^\p{L}\p{N} ._()#-]/gu, '') : '')}`,
+      `MODE=${q(n ? 'reinstall' : 'join')}`,
+      fs.readFileSync(path.join(agentDir(), 'install.sh'), 'utf8').replace(/\r\n/g, '\n'),
+    ].join('\n');
   }
 
   enroll(t: string, info: any): { nodeId: string; secret: string } | null {
-    const n = this.byInstallToken(t);
+    let n = this.byInstallToken(t);
+    if (!n && this.isJoinToken(t)) {
+      // Commande de la page Nodes : la node est créée maintenant (nom et port choisis sur le serveur) ; une RÉINSTALLATION sur le même
+      // serveur reprend la fiche existante (même catégorie, mêmes lignes du pool), son ancien secret cesse de fonctionner.
+      const prev = /^[a-f0-9]{16}$/.test(String(info?.replaces ?? '')) ? this.store.data.nodes[String(info.replaces)] : undefined;
+      n = prev ?? this.newNode({});
+      this.store.data.join = null; // usage unique : une nouvelle commande sera générée pour la suivante
+    }
     if (!n) return null;
+    // Nom par défaut du script (= nom d'hôte) : on garde celui de la node reprise ; un nom saisi la renomme.
+    const keepName = n.enrolled && String(info?.name ?? '') === String(info?.hostname ?? '');
+    if (info?.name !== undefined && !keepName) n.name = this.cleanName(info.name) || n.name;
+    if (info?.port !== undefined) {
+      const p = Math.round(Number(info.port));
+      if (Number.isInteger(p) && p >= 1024 && p <= 65535) n.port = p;
+    }
     const secret = token(32);
     n.secretHash = sha(secret);
     n.install = null; // usage unique

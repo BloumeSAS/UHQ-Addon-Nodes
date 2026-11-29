@@ -45,8 +45,8 @@ L'agent se connecte **vers** le panel : aucun port d'administration à ouvrir su
 ## Démarrage
 
 1. Panel → **Extensions → Nodes → Activer** (embarqué dans l'image du panel).
-2. **Paramètres → Extensions → Nodes** : renseignez l'**URL publique du panel** (ex. `https://panel.exemple.fr`).
-3. Page **Nodes** → **Ajouter une node** → copiez la commande et collez-la sur le serveur en SSH.
+2. Ouvrez la page **Nodes** : la commande d'installation y est affichée (l'adresse du panel est détectée automatiquement). Collez-la sur le serveur en SSH.
+3. Le script vérifie d'abord le serveur (root, architecture, disque, mémoire, accès au panel en IPv4 / IPv6, ports, IP publiques), demande le nom et le port, puis installe tout.
 4. Quand la node est en ligne, cliquez sur **Créer la catégorie** : ses IP apparaissent dans **Pool de proxies**. Attribuez la catégorie aux comptes proxy.
 
 ## Auto-hébergement (déploiement séparé)

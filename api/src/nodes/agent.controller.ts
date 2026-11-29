@@ -38,22 +38,27 @@ export class AgentController {
     return v.startsWith('Bearer ') ? v.slice(7).trim() : '';
   }
 
+  /** Vérification de joignabilité (script d'installation) : aucune donnée. */
+  @Get('ping')
+  ping() {
+    return { ok: true };
+  }
+
   @Get('install.sh')
   install(@Req() req: Request, @Query('t') t: string, @Res() res: Response) {
     this.guard(req);
-    const n = this.nodes.byInstallToken(String(t ?? ''));
-    if (!n) {
+    if (!this.nodes.tokenValid(String(t ?? ''))) {
       this.fail(req);
       res.status(404).type('text/plain').send('echo "Jeton d\'installation invalide ou expiré : générez une nouvelle commande dans le panel." >&2; exit 1\n');
       return;
     }
-    res.type('text/x-shellscript').send(this.nodes.installScript(String(t), n));
+    res.type('text/x-shellscript').send(this.nodes.installScript(String(t)));
   }
 
   @Get('files/:name')
   file(@Req() req: Request, @Param('name') name: string, @Query('t') t: string, @Headers('authorization') auth: string, @Res() res: Response) {
     this.guard(req);
-    const ok = (t && this.nodes.byInstallToken(String(t))) || this.nodes.bySecret(this.bearer(auth));
+    const ok = (t && this.nodes.tokenValid(String(t))) || this.nodes.bySecret(this.bearer(auth));
     if (!ok) {
       this.fail(req);
       throw new NotFoundException();
