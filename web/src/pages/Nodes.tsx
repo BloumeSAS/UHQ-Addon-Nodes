@@ -561,7 +561,7 @@ function ConfigTab({ n, onChanged }: { n: NodeView; onChanged: () => void }) {
       </div>
       <Switch checked={f.ipv6Enabled} onChange={(v) => setF({ ...f, ipv6Enabled: v })} label={t('ipv6Enabled')} />
       <Switch checked={f.rotationLines} onChange={(v) => setF({ ...f, rotationLines: v })} label={`${t('rotation')} — ${t('rotationHint')}`} />
-      <Switch checked={f.ipv4Lines} onChange={(v) => setF({ ...f, ipv4Lines: v })} label={`${t('ipv4Lines')} — ${t('ipv4LinesHint')}`} />
+      <Switch checked={!f.ipv4Lines} onChange={(v) => setF({ ...f, ipv4Lines: !v })} label={`${t('ipv4Lines')} — ${t('ipv4LinesHint')}`} />
       <Field label={t('ipv6Prefix')} hint={t('ipv6PrefixHint')}><input className="input mono" value={f.ipv6Prefix} placeholder={n.net?.v6prefix ?? '2a01:4f8:1:2::/64'} onChange={(e) => setF({ ...f, ipv6Prefix: e.target.value })} /></Field>
       <Field label={t('ipv4Extra')} hint={t('ipv4ExtraHint')}><textarea className="input mono" rows={4} value={f.ipv4Extra} onChange={(e) => setF({ ...f, ipv4Extra: e.target.value })} /></Field>
       <div className="row gap-2" style={{ flexWrap: 'wrap' }}>
