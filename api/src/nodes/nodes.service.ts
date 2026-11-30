@@ -5,6 +5,7 @@ import * as net from 'net';
 import * as path from 'path';
 import { PanelService, SyncLine } from './panel.service';
 import { DEFAULT_SETTINGS, NodeCaps, NodeNet, NodeRec, NodesSettings, NodeStats, StoreService } from './store.service';
+import { own, safeKey } from '../common/own';
 
 export const AGENT_FILES = ['agent.js', 'Dockerfile', 'update.sh', 'uninstall.sh'] as const;
 const INSTALL_TTL_MS = 2 * 3600_000;
@@ -154,7 +155,8 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
   updateSettings(input: Partial<NodesSettings>): NodesSettings {
     const s = { ...this.settings };
     const url = (v: unknown) => {
-      const t = String(v ?? '').trim().replace(/\/+$/, '');
+      let t = String(v ?? '').trim();
+      while (t.endsWith('/')) t = t.slice(0, -1); // sans expression régulière (pas de retour arrière coûteux)
       if (!t) return '';
       let u: URL;
       try {
@@ -194,7 +196,8 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
   // ───────────────────────────── nodes ─────────────────────────────
 
   get(id: string): NodeRec {
-    const n = this.store.data.nodes[id];
+    // Clé PROPRE seulement : un identifiant « __proto__ » / « constructor » ne doit jamais renvoyer un objet du prototype.
+    const n = Object.prototype.hasOwnProperty.call(this.store.data.nodes, id) ? own(this.store.data.nodes, id) : undefined;
     if (!n) throw new NotFoundException('Node introuvable');
     return n;
   }
@@ -351,7 +354,7 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
       lastUpdateAt: null,
     };
     this.applyEdit(n, input);
-    this.store.data.nodes[id] = n;
+    this.store.data.nodes[safeKey(id)] = n;
     return n;
   }
 
@@ -474,7 +477,7 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
     } catch (e: any) {
       this.logger.warn(`Retrait des IP de la node ${n.name} dans le panel : ${e.message}`);
     }
-    delete this.store.data.nodes[n.id];
+    delete this.store.data.nodes[safeKey(n.id)];
     this.store.persist();
   }
 
@@ -545,7 +548,7 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
     if (!n.category || this.syncing.has(n.id)) return;
     const online = this.status(n) === 'online' && n.enabled && !!n.stats?.proxy;
     const lines = this.lines(n);
-    const sig = createHash('sha1').update(JSON.stringify([n.category, online, lines.map((l) => l.url)])).digest('hex');
+    const sig = createHash('sha256').update(JSON.stringify([n.category, online, lines.map((l) => l.url)])).digest('hex');
     if (!force && n.sync?.ok && n.sync.sig === sig) return;
     this.syncing.add(n.id);
     try {
@@ -608,12 +611,13 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
   }
 
   enroll(t: string, info: any): { nodeId: string; secret: string } | null {
-    if (this.store.data.installs) delete this.store.data.installs[sha(t)];
+    if (this.store.data.installs) delete this.store.data.installs[safeKey(sha(t))];
     let n = this.byInstallToken(t);
     if (!n && this.isJoinToken(t)) {
       // Commande de la page Nodes : la node est créée maintenant (nom et port choisis sur le serveur) ; une RÉINSTALLATION sur le même
       // serveur reprend la fiche existante (même catégorie, mêmes lignes du pool), son ancien secret cesse de fonctionner.
-      const prev = /^[a-f0-9]{16}$/.test(String(info?.replaces ?? '')) ? this.store.data.nodes[String(info.replaces)] : undefined;
+      const rep = String(info?.replaces ?? '');
+      const prev = /^[a-f0-9]{16}$/.test(rep) && Object.prototype.hasOwnProperty.call(this.store.data.nodes, rep) ? own(this.store.data.nodes, rep) : undefined;
       n = prev ?? this.newNode({});
       this.store.data.join = null; // usage unique : une nouvelle commande sera générée pour la suivante
     }
