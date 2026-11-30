@@ -1,6 +1,6 @@
 {
   "name": "Nodes",
-  "version": "1.8.0",
+  "version": "1.8.1",
   "description": "Transformez vos serveurs IPv4 / IPv6 en proxies : installation en une commande (Docker), toutes les IP du /64 IPv6 et les IPv4 supplémentaires, supervision (CPU, RAM, disque, connexions, trafic), redémarrage, arrêt et mise à jour à distance, catégorie dédiée dans le pool.",
   "icon": "Server",
   "author": {

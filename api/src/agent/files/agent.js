@@ -8,7 +8,7 @@
  *  - Sert un proxy HTTP (CONNECT + requêtes absolues) authentifié, limité aux IP du panel, qui SORT par l'IP demandée.
  * Aucune dépendance npm : Node.js seul.
  */
-const AGENT_VERSION = '1.7.0';
+const AGENT_VERSION = '1.7.1';
 // Résolutions DNS / sockets : la réserve de fils de libuv (4 par défaut) limitait le nombre de connexions ouvertes en parallèle.
 process.env.UV_THREADPOOL_SIZE = process.env.UV_THREADPOOL_SIZE || '64';
 
@@ -41,9 +41,9 @@ function log(level, msg) {
 }
 let logSentAt = 0; // horodatage du dernier journal envoyé à l'addon
 
-function sh(cmd, args, input) {
+function sh(cmd, args, input, timeout = 20000) {
   return new Promise((resolve) => {
-    const p = execFile(cmd, args, { timeout: 20000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) =>
+    const p = execFile(cmd, args, { timeout, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) =>
       resolve({ ok: !err, out: `${stdout || ''}${stderr || ''}`.trim() }),
     );
     if (input != null) {
@@ -330,7 +330,9 @@ const NDPPD_CONF = `${DATA}/ndppd.conf`;
 const PREFIX_FILE = `${DATA}/prefix6.json`; // dernier préfixe qui a fonctionné : essayé en premier (sinon /48 et /64 alternent à chaque nouvelle liste du panel)
 /** Retire les adresses posées sur l'interface par le repli « adresses posées ». */
 async function removeAssigned(list) {
-  if (list.length) await sh('ip', ['-6', '-force', '-batch', '-'], list.map((a) => `addr del ${a}/128 dev ${iface || defaultIface()}`).join('\n') + '\n');
+  for (let i = 0; i < list.length; i += 2000) {
+    await sh('ip', ['-6', '-force', '-batch', '-'], list.slice(i, i + 2000).map((a) => `addr del ${a}/128 dev ${iface || defaultIface()}`).join('\n') + '\n', 120000);
+  }
   v6assigned = false;
   try {
     fs.unlinkSync(ASSIGNED_FILE);
@@ -367,16 +369,21 @@ async function tryPrefix(p) {
   // Repli : adresses posées sur l'interface (/128, sans détection de doublon) ; le noyau répond lui-même aux demandes de voisinage.
   // Sans liste encore reçue pour ce préfixe, 4 adresses d'essai (la liste du panel suivra une fois le préfixe connu).
   const list = v6set.size ? [...v6set] : Array.from({ length: 4 }, () => randomInPrefix(p));
-  log('info', `IPv6 : ndppd sans effet (${p2.why}) — essai avec ${list.length} adresses posées sur ${iface}.`);
+  log('info', `IPv6 : ndppd sans effet (${p2.why}) — essai avec des adresses posées sur ${iface}.`);
   try {
     writeJson(ASSIGNED_FILE, list);
   } catch {}
-  const b = await sh('ip', ['-6', '-force', '-batch', '-'], list.map((a) => `addr replace ${a}/128 dev ${iface} nodad`).join('\n') + '\n');
-  if (!b.ok) log('warn', `IPv6 : ajout des adresses sur ${iface} : ${b.out.slice(0, 300)}`);
-  // Le noyau a besoin d'un instant pour des milliers d'adresses ; jusqu'à 3 adresses testées (une seule réussite suffit).
-  await new Promise((res) => setTimeout(res, Math.min(8000, 1500 + list.length / 5)));
+  // 1) Méthode testée sur 4 adresses seulement (rapide et fiable) ; 2) si elle marche, toute la liste est posée par paquets de 2000
+  //    (avant : une seule commande pour 50 000 adresses, coupée au bout de 20 s → adresses à moitié posées, test raté, boucle /48 ↔ /64).
+  const sample = list.slice(0, 4);
+  await addAssigned(sample);
+  await new Promise((res) => setTimeout(res, 2500));
   let p3 = { ok: false, why: '' };
-  for (let i = 0; i < 3 && !p3.ok; i++) p3 = await probe6(list[Math.floor(Math.random() * list.length)]);
+  for (let i = 0; i < 3 && !p3.ok; i++) p3 = await probe6(sample[i % sample.length]);
+  if (p3.ok && list.length > sample.length) {
+    const n = await addAssigned(list.slice(sample.length));
+    log('info', `IPv6 : ${n + sample.length} adresses posées sur ${iface}.`);
+  }
   if (p3.ok) {
     v6mode = 'ndp';
     v6set = new Set(list);
@@ -388,6 +395,18 @@ async function tryPrefix(p) {
   log('warn', `IPv6 : ${prefixStr(p)} — même posées sur l'interface, les adresses ne sortent pas (${p3.why}).`);
   await removeAssigned(list);
   return false;
+}
+
+/** Pose des adresses /128 sur l'interface par paquets de 2000 (2 min max par paquet, aucun délai global). */
+async function addAssigned(addrs) {
+  let done = 0;
+  for (let i = 0; i < addrs.length; i += 2000) {
+    const part = addrs.slice(i, i + 2000);
+    const b = await sh('ip', ['-6', '-force', '-batch', '-'], part.map((a) => `addr replace ${a}/128 dev ${iface} nodad`).join('\n') + '\n', 120000);
+    if (!b.ok && b.out) log('warn', `IPv6 : ajout des adresses sur ${iface} : ${b.out.slice(0, 200)}`);
+    done += part.length;
+  }
+  return done;
 }
 
 /** Diagnostic réseau détaillé (bouton du panel) : état du système, puis chaque méthode de sortie IPv6 testée et sa raison. */
@@ -588,7 +607,7 @@ async function setupNetwork() {
     }
     if (v6mode === 'none') {
       v6mode = 'failed';
-      v6prefix = widest;
+      v6prefix = cands[0] || widest;
       if (mainOk) {
         v6reason = 'filtered';
         log('warn', `IPv6 : seule l'adresse principale ${publicIpv6} sort ; toute autre adresse du préfixe est bloquée, même posée sur l'interface. L'hébergeur filtre les adresses (anti-usurpation) : demandez-lui de router le préfixe vers ce serveur ou de lever ce filtrage. Nouvel essai automatique toutes les 30 min.`);
