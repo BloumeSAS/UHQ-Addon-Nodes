@@ -28,7 +28,43 @@ export interface NodesSettings {
   offlineAfterSec: number;
   /** Une IPv6 qui vise un site sans IPv6 sort par l'IPv4 de la node (sinon la connexion échoue). */
   v6FallbackV4: boolean;
+  /** Réglages avancés appliqués à chaque NOUVELLE node (modifiables ensuite node par node). */
+  defaults?: NodeAdvanced;
 }
+
+/** Réglages avancés d'une node (poussés à l'agent). 0 = illimité / automatique. */
+export interface NodeAdvanced {
+  /** Méthode IPv6 imposée : auto = routé → ndppd → adresses posées. */
+  v6Mode: 'auto' | 'routed' | 'ndppd' | 'assigned';
+  /** Taille du préfixe essayé (0 = automatique : /64 d'abord). */
+  prefixLen: 0 | 48 | 56 | 64;
+  /** Mode « adresses posées » + rotation : les adresses utilisées sont remplacées par des neuves. */
+  refresh: boolean;
+  /** Délai avant d'utiliser une adresse neuve (s). */
+  warmupSec: number;
+  /** Adresses remplacées au maximum par passage (toutes les 3 s). */
+  refreshBatch: number;
+  /** Connexions simultanées max sur la node (0 = illimité). */
+  maxConns: number;
+  /** Débit max de la node en Mbit/s, montant + descendant chacun (0 = illimité). */
+  maxMbps: number;
+  /** Sites interdits (domaine et ses sous-domaines, ou IP). */
+  blockedHosts: string[];
+  /** Ports de destination interdits (en plus du SMTP, toujours bloqué). */
+  blockedPorts: number[];
+}
+
+export const DEFAULT_ADVANCED: NodeAdvanced = {
+  v6Mode: 'auto',
+  prefixLen: 0,
+  refresh: true,
+  warmupSec: 8,
+  refreshBatch: 2000,
+  maxConns: 0,
+  maxMbps: 0,
+  blockedHosts: [],
+  blockedPorts: [],
+};
 
 export const DEFAULT_SETTINGS: NodesSettings = {
   publicUrl: '',
@@ -111,6 +147,7 @@ export interface NodeRec {
   rotationLines: boolean;
   /** Lignes IPv4 dans le pool (désactivé : seules les IPv6 servent de sortie). */
   ipv4Lines?: boolean;
+  adv?: NodeAdvanced;
   configVersion: number;
   // ── Catégorie du panel ──
   category: string | null;

@@ -32,7 +32,7 @@ function DeleteOptions({ opts, enrolled, category }: { opts: { current: { uninst
 export interface NodeView {
   id: string; name: string; createdAt: string; status: 'online' | 'offline' | 'pending'; enrolled: boolean; installPending: boolean; installExpiresAt: number | null;
   host: string; effectiveHost: string | null; port: number; user: string; pass: string; enabled: boolean;
-  ipv4Extra: string[]; ipv6Enabled: boolean; ipv6Prefix: string; ipv6Count: number; rotationLines: boolean; ipv4Lines: boolean; updating: boolean; configuring: boolean; sharedName: string | null;
+  ipv4Extra: string[]; ipv6Enabled: boolean; ipv6Prefix: string; ipv6Count: number; rotationLines: boolean; ipv4Lines: boolean; adv?: Adv; updating: boolean; configuring: boolean; sharedName: string | null;
   category: string | null; color: string; lastSeen: number | null; version: string | null; latestVersion: string; updateAvailable: boolean;
   stats: { cpu: number | null; cpus: number; load: number[]; mem: { total: number; used: number } | null; disk: { total: number; used: number } | null; uptime: number; conns: number; total: number; rx: number; tx: number; refused: number; errors: number; smtp?: number; proxy: boolean } | null;
   net: { ipv4: string[]; publicIpv4: string | null; publicIpv6: string | null; v6prefix: string | null; v6mode: 'routed' | 'ndp' | 'failed' | 'none'; v6listed: number; iface: string | null } | null;
@@ -126,6 +126,84 @@ function Chart({ title, points, fmt, max: fixedMax, height = 110 }: { title: str
   );
 }
 
+
+type Adv = { v6Mode: 'auto' | 'routed' | 'ndppd' | 'assigned'; prefixLen: number; refresh: boolean; warmupSec: number; refreshBatch: number; maxConns: number; maxMbps: number; blockedHosts: string[]; blockedPorts: number[] };
+type AdvForm = Omit<Adv, 'blockedHosts' | 'blockedPorts' | 'warmupSec' | 'refreshBatch' | 'maxConns' | 'maxMbps'> & { warmupSec: string; refreshBatch: string; maxConns: string; maxMbps: string; blockedHosts: string; blockedPorts: string };
+const ADV0: Adv = { v6Mode: 'auto', prefixLen: 0, refresh: true, warmupSec: 8, refreshBatch: 2000, maxConns: 0, maxMbps: 0, blockedHosts: [], blockedPorts: [] };
+const toAdvForm = (x?: Partial<Adv> | null): AdvForm => {
+  const a = { ...ADV0, ...(x ?? {}) };
+  return { ...a, warmupSec: String(a.warmupSec), refreshBatch: String(a.refreshBatch), maxConns: String(a.maxConns), maxMbps: String(a.maxMbps), blockedHosts: a.blockedHosts.join('\n'), blockedPorts: a.blockedPorts.join(', ') };
+};
+const fromAdvForm = (f: AdvForm) => ({ ...f, warmupSec: Number(f.warmupSec), refreshBatch: Number(f.refreshBatch), maxConns: Number(f.maxConns || 0), maxMbps: Number(f.maxMbps || 0) });
+
+/** Réglages avancés (une node, ou valeurs par défaut des nouvelles nodes). */
+function AdvancedFields({ v, set }: { v: AdvForm; set: (v: AdvForm) => void }) {
+  const t = useT();
+  return (
+    <div className="stack">
+      <div className="form-grid">
+        <Field label={t('adv.v6Mode')} hint={t('adv.v6ModeHint')}>
+          <select className="input" value={v.v6Mode} onChange={(e) => set({ ...v, v6Mode: e.target.value as Adv['v6Mode'] })}>
+            {(['auto', 'routed', 'ndppd', 'assigned'] as const).map((m) => <option key={m} value={m}>{t(`adv.m.${m}`)}</option>)}
+          </select>
+        </Field>
+        <Field label={t('adv.prefixLen')} hint={t('adv.prefixLenHint')}>
+          <select className="input" value={String(v.prefixLen)} onChange={(e) => set({ ...v, prefixLen: Number(e.target.value) })}>
+            <option value="0">{t('adv.auto64')}</option><option value="64">/64</option><option value="56">/56</option><option value="48">/48</option>
+          </select>
+        </Field>
+        <Field label={t('adv.maxConns')} hint={t('adv.zeroUnlimited')}><input className="input" type="number" min={0} value={v.maxConns} onChange={(e) => set({ ...v, maxConns: e.target.value })} /></Field>
+        <Field label={t('adv.maxMbps')} hint={t('adv.maxMbpsHint')}><input className="input" type="number" min={0} value={v.maxMbps} onChange={(e) => set({ ...v, maxMbps: e.target.value })} /></Field>
+      </div>
+      <Switch checked={v.refresh} onChange={(x) => set({ ...v, refresh: x })} label={`${t('adv.refresh')} — ${t('adv.refreshHint')}`} />
+      {v.refresh && (
+        <div className="form-grid">
+          <Field label={t('adv.warmup')} hint={t('adv.warmupHint')}><input className="input" type="number" min={0} max={120} value={v.warmupSec} onChange={(e) => set({ ...v, warmupSec: e.target.value })} /></Field>
+          <Field label={t('adv.batch')} hint={t('adv.batchHint')}><input className="input" type="number" min={1} max={10000} value={v.refreshBatch} onChange={(e) => set({ ...v, refreshBatch: e.target.value })} /></Field>
+        </div>
+      )}
+      <div className="form-grid">
+        <Field label={t('adv.blockedHosts')} hint={t('adv.blockedHostsHint')}><textarea className="input mono" rows={3} value={v.blockedHosts} placeholder="example.com" onChange={(e) => set({ ...v, blockedHosts: e.target.value })} /></Field>
+        <Field label={t('adv.blockedPorts')} hint={t('adv.blockedPortsHint')}><textarea className="input mono" rows={3} value={v.blockedPorts} placeholder="22, 3389" onChange={(e) => set({ ...v, blockedPorts: e.target.value })} /></Field>
+      </div>
+    </div>
+  );
+}
+
+/** Réglages appliqués à chaque nouvelle node. */
+function DefaultsModal({ onClose }: { onClose: () => void }) {
+  const t = useT();
+  const api = useApi();
+  const q = useFetch<{ defaults?: Adv }>('settings');
+  const [v, setV] = useState<AdvForm | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (q.data && !v) setV(toAdvForm(q.data.defaults));
+  }, [q.data, v]);
+  const save = async () => {
+    if (!v) return;
+    setBusy(true);
+    try {
+      await api.put('settings', { defaults: fromAdvForm(v) });
+      toast.success(t('saved'));
+      onClose();
+    } catch (e: any) {
+      toast.error(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title={t('adv.defaults')} onClose={onClose} busy={busy} size="lg"
+      footer={<><button className="btn btn-outline" onClick={onClose}>{t('adv.cancel')}</button><button className="btn btn-primary" onClick={save} disabled={busy || !v}>{t('save')}</button></>}>
+      <div className="stack">
+        <p className="text-sm text-muted">{t('adv.defaultsHint')}</p>
+        {v ? <AdvancedFields v={v} set={setV} /> : <PageSkeleton rows={3} />}
+      </div>
+    </Modal>
+  );
+}
+
 const STATUS_TONE = { online: 'good', offline: 'bad', pending: 'warn' } as const;
 
 export default function Nodes() {
@@ -134,6 +212,7 @@ export default function Nodes() {
   const q = useFetch<ListResp>(token && role === 'ADMIN' ? 'nodes' : null);
   const [install, setInstall] = useState<{ nodeId: string; command: string; expiresAt: number; port: number; reinstall?: boolean } | null>(null);
   const [detail, setDetail] = useState<string | null>(null);
+  const [defaults, setDefaults] = useState(false);
 
   useEffect(() => {
     const id = setInterval(q.reload, 5000);
@@ -153,7 +232,9 @@ export default function Nodes() {
     <div className="page stack">
       <div className="page-head">
         <div><h1 className="page-title">{t('title')}</h1><p className="page-sub">{t('sub')}</p></div>
+        <button className="btn btn-outline" onClick={() => setDefaults(true)}><Icon name="settings" size={13} />{t('adv.defaults')}</button>
       </div>
+      {defaults && <DefaultsModal onClose={() => setDefaults(false)} />}
       {!configured ? <Notice tone="warn" icon="settings">{t('notConfigured')}</Notice> : join && <JoinCard join={join} onRenewed={q.reload} />}
       {nodes.length > 0 && (
         <div className="stat-grid">
@@ -530,10 +611,12 @@ function ConfigTab({ n, onChanged }: { n: NodeView; onChanged: () => void }) {
   const t = useT();
   const { run, busy, setBusy, confirmEl, api } = useNodeActions(n, onChanged);
   const [f, setF] = useState({ name: n.name, host: n.host, port: String(n.port), ipv6Count: String(n.ipv6Count), ipv4Extra: n.ipv4Extra.join('\n'), ipv6Prefix: n.ipv6Prefix, ipv6Enabled: n.ipv6Enabled, rotationLines: n.rotationLines, ipv4Lines: n.ipv4Lines, color: n.color });
+  const [adv, setAdv] = useState<AdvForm>(() => toAdvForm(n.adv));
+  const [showAdv, setShowAdv] = useState(false);
   const save = async () => {
     setBusy(true);
     try {
-      await api.patch(`nodes/${n.id}`, { ...f, port: Number(f.port), ipv6Count: Number(f.ipv6Count) });
+      await api.patch(`nodes/${n.id}`, { ...f, port: Number(f.port), ipv6Count: Number(f.ipv6Count), adv: fromAdvForm(adv) });
       toast.success(t('saved'));
       onChanged();
     } catch (e: any) {
@@ -564,6 +647,8 @@ function ConfigTab({ n, onChanged }: { n: NodeView; onChanged: () => void }) {
       <Switch checked={!f.ipv4Lines} onChange={(v) => setF({ ...f, ipv4Lines: !v })} label={`${t('ipv4Lines')} — ${t('ipv4LinesHint')}`} />
       <Field label={t('ipv6Prefix')} hint={t('ipv6PrefixHint')}><input className="input mono" value={f.ipv6Prefix} placeholder={n.net?.v6prefix ?? '2a01:4f8:1:2::/64'} onChange={(e) => setF({ ...f, ipv6Prefix: e.target.value })} /></Field>
       <Field label={t('ipv4Extra')} hint={t('ipv4ExtraHint')}><textarea className="input mono" rows={4} value={f.ipv4Extra} onChange={(e) => setF({ ...f, ipv4Extra: e.target.value })} /></Field>
+      <button className="btn btn-outline" style={{ alignSelf: 'flex-start' }} onClick={() => setShowAdv(!showAdv)}><Icon name="settings" size={13} />{t('adv.title')} {showAdv ? '▴' : '▾'}</button>
+      {showAdv && <AdvancedFields v={adv} set={setAdv} />}
       <div className="row gap-2" style={{ flexWrap: 'wrap' }}>
         <button className="btn btn-primary" onClick={save} disabled={busy}>{t('save')}</button>
         {n.enrolled && <button className="btn btn-outline" onClick={() => run('resync')} disabled={busy}><Icon name="refresh" size={13} />{t('a.resync')}</button>}

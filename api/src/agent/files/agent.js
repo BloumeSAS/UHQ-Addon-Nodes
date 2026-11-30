@@ -8,7 +8,7 @@
  *  - Sert un proxy HTTP (CONNECT + requêtes absolues) authentifié, limité aux IP du panel, qui SORT par l'IP demandée.
  * Aucune dépendance npm : Node.js seul.
  */
-const AGENT_VERSION = '1.6.0';
+const AGENT_VERSION = '1.7.0';
 // Résolutions DNS / sockets : la réserve de fils de libuv (4 par défaut) limitait le nombre de connexions ouvertes en parallèle.
 process.env.UV_THREADPOOL_SIZE = process.env.UV_THREADPOOL_SIZE || '64';
 
@@ -201,6 +201,28 @@ let server = null;
 let serverPort = null;
 let netKey = '';
 const SMTP_PORTS = new Set([25, 465, 587]);
+/** Réglages avancés poussés par le panel (valeurs par défaut si absents). */
+const adv = () => Object.assign({ v6Mode: 'auto', prefixLen: 0, refresh: true, warmupSec: 8, refreshBatch: 2000, maxConns: 0, maxMbps: 0, blockedHosts: [], blockedPorts: [] }, (config && config.adv) || {});
+/** Destination interdite par la liste de la node (domaine et sous-domaines, IP, ou port). */
+function blockedDest(host, port) {
+  const a = adv();
+  if ((a.blockedPorts || []).includes(port)) return true;
+  const h = String(host).toLowerCase().replace(/\.$/, '');
+  return (a.blockedHosts || []).some((b) => h === b || h.endsWith(`.${b}`));
+}
+/** Limiteur de débit commun à toute la node (seau à jetons, par sens). */
+const buckets = { up: { tokens: 0, at: 0 }, down: { tokens: 0, at: 0 } };
+function takeTokens(dir, n) {
+  const mbps = adv().maxMbps;
+  if (!mbps) return 0;
+  const rate = (mbps * 1e6) / 8; // octets par seconde
+  const b = buckets[dir];
+  const now = Date.now();
+  b.tokens = Math.min(rate, b.tokens + ((now - b.at) / 1000) * rate);
+  b.at = now;
+  b.tokens -= n;
+  return b.tokens >= 0 ? 0 : Math.ceil((-b.tokens / rate) * 1000);
+}
 
 function defaultIface() {
   try {
@@ -324,14 +346,16 @@ async function cleanLeftovers() {
 async function tryPrefix(p) {
   const r = await sh('ip', ['-6', 'route', 'replace', 'local', prefixStr(p), 'dev', 'lo']);
   if (!r.ok) log('warn', `route locale IPv6 : ${r.out}`);
-  const p1 = await probe6(randomInPrefix(p));
+  const mode = adv().v6Mode;
+  const p1 = mode === 'auto' || mode === 'routed' ? await probe6(randomInPrefix(p)) : { ok: false, why: `méthode « ${mode} » imposée` };
   if (p1.ok) {
     v6mode = 'routed';
     log('info', `IPv6 : préfixe ${prefixStr(p)} routé — toutes les adresses sont utilisables.`);
     return true;
   }
   log('info', `IPv6 : ${prefixStr(p)} non routé (${p1.why}) — essai en mode « sur le lien » avec ndppd.`);
-  const nd = await startNdppd();
+  if (mode === 'routed') return false;
+  const nd = mode === 'assigned' ? false : await startNdppd();
   const p2 = nd ? await probe6(randomInPrefix(p)) : { ok: false, why: 'ndppd ne démarre pas' };
   if (p2.ok) {
     v6mode = 'ndp';
@@ -339,6 +363,7 @@ async function tryPrefix(p) {
     return true;
   }
   stopNdppd();
+  if (mode === 'ndppd') return false;
   // Repli : adresses posées sur l'interface (/128, sans détection de doublon) ; le noyau répond lui-même aux demandes de voisinage.
   // Sans liste encore reçue pour ce préfixe, 4 adresses d'essai (la liste du panel suivra une fois le préfixe connu).
   const list = v6set.size ? [...v6set] : Array.from({ length: 4 }, () => randomInPrefix(p));
@@ -545,6 +570,8 @@ async function setupNetwork() {
     // Le /64 de l'adresse principale d'abord (cas de loin le plus courant chez les hébergeurs), puis le préfixe plus large détecté.
     let cands = [widest];
     if (!forced && main && widest.len < 64) cands = [makePrefix(main.address, 64), widest];
+    const plen = adv().prefixLen;
+    if (!forced && main && plen) cands = [makePrefix(main.address, plen)];
     const last = readJson(PREFIX_FILE);
     const lastIdx = last ? cands.findIndex((c) => prefixStr(c) === last.prefix) : -1;
     if (lastIdx > 0 && cands[lastIdx].len === 64) cands = [cands[lastIdx], ...cands.filter((_, i) => i !== lastIdx)];
@@ -610,10 +637,10 @@ function nextV6(whole) {
 /** Mode « adresses posées » + rotation : toutes les 3 s, les adresses utilisées (et libres) sont remplacées par des neuves du préfixe. */
 let refreshing = false;
 async function refreshUsed() {
-  if (refreshing || !config || !config.rotate || !v6assigned || !usedV6.size) return;
+  if (refreshing || !config || !config.rotate || !adv().refresh || !v6assigned || !usedV6.size) return;
   refreshing = true;
   try {
-    const old = [...usedV6].filter((a) => !inUse.get(a)).slice(0, 2000);
+    const old = [...usedV6].filter((a) => !inUse.get(a)).slice(0, adv().refreshBatch || 2000);
     if (!old.length) return;
     const fresh = old.map(() => randomInPrefix(v6prefix));
     const dev = iface || defaultIface();
@@ -628,7 +655,7 @@ async function refreshUsed() {
     setTimeout(() => {
       for (const a of fresh) v6set.add(a);
       rot6 = rot6.concat(fresh);
-    }, 8000).unref();
+    }, adv().warmupSec * 1000).unref();
     try {
       writeJson(ASSIGNED_FILE, [...v6set]);
     } catch {}
@@ -721,7 +748,7 @@ function dial(host, port, egress) {
         up.setNoDelay(true);
         if (family === 6) {
           inUse.set(localAddress, (inUse.get(localAddress) || 0) + 1);
-          if (v6assigned && config.rotate) usedV6.add(localAddress);
+          if (v6assigned && config.rotate && adv().refresh) usedV6.add(localAddress);
           up.once('close', () => {
             const n = (inUse.get(localAddress) || 1) - 1;
             if (n > 0) inUse.set(localAddress, n);
@@ -785,8 +812,22 @@ function isBadV6(ip) {
 }
 
 function pipeCounted(a, b) {
-  a.on('data', (c) => (counters.tx += c.length));
-  b.on('data', (c) => (counters.rx += c.length));
+  a.on('data', (c) => {
+    counters.tx += c.length;
+    const w = takeTokens('up', c.length);
+    if (w) {
+      a.pause();
+      setTimeout(() => a.resume(), w);
+    }
+  });
+  b.on('data', (c) => {
+    counters.rx += c.length;
+    const w = takeTokens('down', c.length);
+    if (w) {
+      b.pause();
+      setTimeout(() => b.resume(), w);
+    }
+  });
   a.pipe(b);
   b.pipe(a);
   const idle = () => {
@@ -807,6 +848,11 @@ function handle(sock) {
   const src = String(sock.remoteAddress || '').replace(/^::ffff:/, '');
   const allow = allowed();
   if (allow.size && !allow.has(src)) {
+    counters.refused += 1;
+    return sock.destroy();
+  }
+  const mc = adv().maxConns;
+  if (mc && counters.active >= mc) {
     counters.refused += 1;
     return sock.destroy();
   }
@@ -857,6 +903,7 @@ function handle(sock) {
           counters.smtp += 1;
           return deny(sock, 403, 'Forbidden');
         }
+        if (blockedDest(host, port)) return deny(sock, 403, 'Forbidden');
         const up = await dialRobust(host, port, egress, pinned);
         sock.write('HTTP/1.1 200 Connection established\r\n\r\n');
         if (rest.length) up.write(rest);
@@ -870,6 +917,7 @@ function handle(sock) {
         counters.smtp += 1;
         return deny(sock, 403, 'Forbidden');
       }
+      if (blockedDest(u.hostname.replace(/^\[|\]$/g, ''), Number(u.port) || 80)) return deny(sock, 403, 'Forbidden');
       const up = await dialRobust(u.hostname.replace(/^\[|\]$/g, ''), Number(u.port) || 80, egress, pinned);
       const kept = headers.filter((h) => !/^(proxy-authorization|proxy-connection|connection|keep-alive):/i.test(h));
       up.write(`${method} ${u.pathname}${u.search} ${version || 'HTTP/1.1'}\r\n${kept.join('\r\n')}\r\nConnection: close\r\n\r\n`);
@@ -1057,6 +1105,7 @@ async function enroll() {
     name: e.name,
     port: e.port,
     replaces: e.replaces || undefined,
+    mode: e.mode || undefined,
   });
   if (!r || !r.nodeId || !r.secret) throw new Error('réponse d\'inscription invalide');
   state = { base: e.base, nodeId: r.nodeId, secret: r.secret };
@@ -1103,9 +1152,9 @@ async function flush() {
     if (newLogs.length) logSentAt = newLogs[newLogs.length - 1].at;
     const r = await call(state.base, '/api/agent/heartbeat', body, state.secret);
     if (r && r.config && (!config || r.config.version !== config.version)) {
-      const netChanged = JSON.stringify([r.config.ipv4Extra, r.config.ipv6Prefix, r.config.ipv6List, r.config.ipv6Enabled]) !== netKey;
+      const netChanged = JSON.stringify([r.config.ipv4Extra, r.config.ipv6Prefix, r.config.ipv6List, r.config.ipv6Enabled, (r.config.adv || {}).v6Mode, (r.config.adv || {}).prefixLen]) !== netKey;
       config = r.config;
-      netKey = JSON.stringify([config.ipv4Extra, config.ipv6Prefix, config.ipv6List, config.ipv6Enabled]);
+      netKey = JSON.stringify([config.ipv4Extra, config.ipv6Prefix, config.ipv6List, config.ipv6Enabled, (config.adv || {}).v6Mode, (config.adv || {}).prefixLen]);
       try {
         writeJson(CONFIG_FILE, config);
       } catch {}
@@ -1126,7 +1175,7 @@ async function main() {
   const saved = state ? readJson(CONFIG_FILE) : null;
   if (saved && saved.version) {
     config = saved;
-    netKey = JSON.stringify([config.ipv4Extra, config.ipv6Prefix, config.ipv6List, config.ipv6Enabled]);
+    netKey = JSON.stringify([config.ipv4Extra, config.ipv6Prefix, config.ipv6List, config.ipv6Enabled, (config.adv || {}).v6Mode, (config.adv || {}).prefixLen]);
   }
   // Réseau préparé AVANT l'inscription : les capacités détectées (type, IPv4, préfixe IPv6, mode) partent dès la poignée de main.
   await setupNetwork().catch((e) => log('error', `Réseau : ${e.message}`));

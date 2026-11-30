@@ -2,6 +2,25 @@
 # Vérifications préalables AVANT toute modification du système, puis questions (si un terminal est disponible), puis installation.
 # Sans terminal (installation automatisée) : valeurs par défaut, ou variables UHQ_NAME, UHQ_PORT, UHQ_YES=1.
 set -uo pipefail
+# Options (curl … | sudo bash -s -- --yes --name "Paris 1" --port 28900 --ipv6-only) :
+#   --yes / -y           aucune question (valeurs par défaut ou options ci-dessous)
+#   --name NOM           nom de la node        --port PORT   port du proxy
+#   --ipv4-only          IPv4 seule (IPv6 désactivée)   --ipv6-only   IPv6 seule (IPv4 exclues du pool)
+NODE_MODE=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -y|--yes) UHQ_YES=1;;
+    --name) UHQ_NAME="${2:-}"; shift;;
+    --name=*) UHQ_NAME="${1#*=}";;
+    --port) UHQ_PORT="${2:-}"; shift;;
+    --port=*) UHQ_PORT="${1#*=}";;
+    --ipv4-only) NODE_MODE=ipv4-only;;
+    --ipv6-only) NODE_MODE=ipv6-only;;
+    -h|--help) sed -n '2,12p' "$0" 2>/dev/null; echo "Options : --yes --name NOM --port PORT --ipv4-only --ipv6-only"; exit 0;;
+    *) echo "Option inconnue : $1 (--help)"; exit 1;;
+  esac
+  shift
+done
 DIR=/opt/uhq-node
 MIN_DISK_MB=3072
 MIN_RAM_MB=256
@@ -213,7 +232,7 @@ done
 OLD_ID="$(grep -o '"nodeId":"[a-f0-9]*"' "$DIR/agent.json" 2>/dev/null | cut -d'"' -f4 || true)"
 if [ "$REINSTALL" = 1 ]; then rm -f "$DIR/agent.json"; fi
 JNAME="$(printf '%s' "$NAME" | tr -d '"\\' | cut -c1-50)"
-( umask 077; printf '{"base":"%s","token":"%s","name":"%s","port":%s,"replaces":"%s"}' "$BASE" "$TOKEN" "$JNAME" "$PORT" "${OLD_ID:-}" > "$DIR/enroll.json" )
+( umask 077; printf '{"base":"%s","token":"%s","name":"%s","port":%s,"replaces":"%s","mode":"%s"}' "$BASE" "$TOKEN" "$JNAME" "$PORT" "${OLD_ID:-}" "$NODE_MODE" > "$DIR/enroll.json" )
 STAGE=build; report build running
 run_step "Construction et démarrage de l'agent" env BUILD_DIR="$DIR/build" HOST_DATA="$DIR" sh "$DIR/build/update.sh"
 STAGE=starting; report starting running

@@ -4,13 +4,45 @@ import * as fs from 'fs';
 import * as net from 'net';
 import * as path from 'path';
 import { PanelService, SyncLine } from './panel.service';
-import { DEFAULT_SETTINGS, NodeCaps, NodeNet, NodeRec, NodesSettings, NodeStats, StoreService } from './store.service';
+import { DEFAULT_ADVANCED, DEFAULT_SETTINGS, NodeAdvanced, NodeCaps, NodeNet, NodeRec, NodesSettings, NodeStats, StoreService } from './store.service';
 import { own, safeKey } from '../common/own';
 
 export const AGENT_FILES = ['agent.js', 'Dockerfile', 'update.sh', 'uninstall.sh'] as const;
 const INSTALL_TTL_MS = 2 * 3600_000;
 /** Adresses IPv6 listées par node (une ligne du pool chacune). */
 const MAX_V6 = 50_000;
+
+/** Nettoie des réglages avancés reçus (valeurs bornées, listes filtrées). */
+export function cleanAdvanced(input: any, base: NodeAdvanced = DEFAULT_ADVANCED): NodeAdvanced {
+  const o: NodeAdvanced = { ...DEFAULT_ADVANCED, ...base, blockedHosts: [...(base.blockedHosts ?? [])], blockedPorts: [...(base.blockedPorts ?? [])] };
+  if (!input || typeof input !== 'object') return o;
+  const int = (v: unknown, min: number, max: number, d: number) => {
+    const n = Math.round(Number(v));
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : d;
+  };
+  if (['auto', 'routed', 'ndppd', 'assigned'].includes(input.v6Mode)) o.v6Mode = input.v6Mode;
+  if (input.prefixLen !== undefined) o.prefixLen = ([0, 48, 56, 64].includes(Number(input.prefixLen)) ? Number(input.prefixLen) : 0) as NodeAdvanced['prefixLen'];
+  if (input.refresh !== undefined) o.refresh = !!input.refresh;
+  if (input.warmupSec !== undefined) o.warmupSec = int(input.warmupSec, 0, 120, 8);
+  if (input.refreshBatch !== undefined) o.refreshBatch = int(input.refreshBatch, 1, 10000, 2000);
+  if (input.maxConns !== undefined) o.maxConns = int(input.maxConns, 0, 1_000_000, 0);
+  if (input.maxMbps !== undefined) o.maxMbps = int(input.maxMbps, 0, 100_000, 0);
+  if (input.blockedHosts !== undefined) {
+    const list = (Array.isArray(input.blockedHosts) ? input.blockedHosts : String(input.blockedHosts).split(/[\s,;]+/))
+      .map((x: unknown) => String(x).trim().toLowerCase().replace(/^\*\./, '').replace(/^\.+|\.+$/g, ''))
+      .filter(Boolean);
+    const bad = list.find((h: string) => !net.isIP(h) && !/^(?=.{1,253}$)([a-z0-9-]{1,63}\.)*[a-z0-9-]{1,63}$/.test(h));
+    if (bad) throw new BadRequestException(`Site invalide : ${bad}`);
+    o.blockedHosts = [...new Set<string>(list)].slice(0, 2000);
+  }
+  if (input.blockedPorts !== undefined) {
+    const list = (Array.isArray(input.blockedPorts) ? input.blockedPorts : String(input.blockedPorts).split(/[\s,;]+/)).filter((x: unknown) => String(x).trim() !== '');
+    const bad = list.find((x: unknown) => !/^\d+$/.test(String(x)) || Number(x) < 1 || Number(x) > 65535);
+    if (bad !== undefined) throw new BadRequestException(`Port invalide : ${bad}`);
+    o.blockedPorts = [...new Set<number>(list.map(Number))].slice(0, 500);
+  }
+  return o;
+}
 const HISTORY_MAX = 1440; // 24 h à 1 point par minute
 const ACTIONS = ['restart', 'update', 'resync', 'uninstall', 'diagnose'] as const;
 export type NodeAction = (typeof ACTIONS)[number];
@@ -173,6 +205,7 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
     if (input.ipv6Count !== undefined) s.ipv6Count = Math.min(MAX_V6, Math.max(0, Math.round(Number(input.ipv6Count) || 0)));
     if (input.offlineAfterSec !== undefined) s.offlineAfterSec = Math.min(600, Math.max(15, Math.round(Number(input.offlineAfterSec) || 30)));
     for (const k of ['rotationLines', 'restrictToPanel', 'autoUpdate', 'v6FallbackV4'] as const) if (input[k] !== undefined) s[k] = !!input[k];
+    if (input.defaults !== undefined) s.defaults = cleanAdvanced(input.defaults, s.defaults ?? DEFAULT_ADVANCED);
     if (input.sharedCategory !== undefined) s.sharedCategory = String(input.sharedCategory ?? '').replace(/[^\p{L}\p{N} ._()\-#]/gu, '').trim().slice(0, 60);
     if (input.extraAllowedIps !== undefined) {
       const ips = String(input.extraAllowedIps).split(/[\s,;]+/).filter(Boolean);
@@ -252,6 +285,7 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
       caps: n.caps ?? null,
       ipCount: counts,
       ipv4Lines: n.ipv4Lines !== false,
+      adv: n.adv ?? DEFAULT_ADVANCED,
       updating: this.updating(n),
       configuring: this.status(n) === 'online' && (!!n.settling || (n.appliedVersion !== undefined && n.appliedVersion !== n.configVersion)),
       sharedName: this.settings.sharedCategory || null,
@@ -337,6 +371,7 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
       ipv6List: [],
       ipv6ListPrefix: null,
       rotationLines: s.rotationLines,
+      adv: cleanAdvanced(null, s.defaults ?? DEFAULT_ADVANCED),
       configVersion: 1,
       category: null,
       color: /^#[0-9a-f]{6}$/i.test(String(input.color ?? '')) ? String(input.color) : '#0ea5e9',
@@ -393,6 +428,7 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
     if (input.ipv6Enabled !== undefined) n.ipv6Enabled = !!input.ipv6Enabled;
     if (input.rotationLines !== undefined) n.rotationLines = !!input.rotationLines;
     if (input.ipv4Lines !== undefined) n.ipv4Lines = !!input.ipv4Lines;
+    if (input.adv !== undefined) n.adv = cleanAdvanced(input.adv, n.adv ?? DEFAULT_ADVANCED);
     if (input.enabled !== undefined) n.enabled = !!input.enabled;
     if (input.color !== undefined && /^#[0-9a-f]{6}$/i.test(String(input.color))) n.color = String(input.color);
     this.ensureV6List(n);
@@ -622,6 +658,9 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
     // Nom par défaut du script (= nom d'hôte) : on garde celui de la node reprise ; un nom saisi la renomme.
     const keepName = n.enrolled && String(info?.name ?? '') === String(info?.hostname ?? '');
     if (info?.name !== undefined && !keepName) n.name = this.cleanName(info.name) || n.name;
+    // Mode imposé par le script d'installation (--ipv4-only / --ipv6-only).
+    if (info?.mode === 'ipv4-only') n.ipv6Enabled = false;
+    if (info?.mode === 'ipv6-only') n.ipv4Lines = false;
     if (info?.port !== undefined) {
       const p = Math.round(Number(info.port));
       if (Number.isInteger(p) && p >= 1024 && p <= 65535) n.port = p;
@@ -693,6 +732,7 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
       ipv6List: n.ipv6List,
       rotate: n.rotationLines,
       v6FallbackV4: s.v6FallbackV4 && n.ipv4Lines !== false && n.caps?.node_type !== 'ipv6-only',
+      adv: n.adv ?? DEFAULT_ADVANCED,
     };
   }
 

@@ -1,6 +1,6 @@
 {
   "name": "uhq-addon-nodes",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "Addon Nodes pour UHQ Panel OS — serveurs IPv4 / IPv6 transformés en proxies (NestJS + React)",
   "private": true,
   "scripts": {
