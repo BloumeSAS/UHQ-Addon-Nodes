@@ -695,7 +695,7 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
       ipv6Prefix: n.ipv6Prefix,
       ipv6List: n.ipv6List,
       rotate: n.rotationLines,
-      v6FallbackV4: s.v6FallbackV4 && n.caps?.node_type !== 'ipv6-only',
+      v6FallbackV4: s.v6FallbackV4 && n.ipv4Lines !== false && n.caps?.node_type !== 'ipv6-only',
     };
   }
 
