@@ -304,6 +304,7 @@ async function probe6(addr) {
 let v6assigned = false;
 let v6reason = ''; // filtered (seule l'adresse principale sort) | no_ipv6 (rien ne sort) | ''
 const ASSIGNED_FILE = `${DATA}/assigned6.json`;
+const NDPPD_CONF = `${DATA}/ndppd.conf`;
 const PREFIX_FILE = `${DATA}/prefix6.json`; // dernier préfixe qui a fonctionné : essayé en premier (sinon /48 et /64 alternent à chaque nouvelle liste du panel)
 /** Retire les adresses posées sur l'interface par le repli « adresses posées ». */
 async function removeAssigned(list) {
@@ -403,12 +404,13 @@ function stopNdppd() {
 async function startNdppd() {
   stopNdppd();
   const conf = `proxy ${iface} {\n  router no\n  timeout 500\n  ttl 30000\n  rule ${prefixStr(v6prefix)} {\n    static\n  }\n}\n`;
-  fs.writeFileSync('/tmp/ndppd.conf', conf);
+  // Dans le dossier de données de l'agent (pas /tmp, partagé) ; fichier réservé à root.
+  fs.writeFileSync(NDPPD_CONF, conf, { mode: 0o600 });
   writeSysctl('net.ipv6.conf.all.proxy_ndp', 1);
   writeSysctl(`net.ipv6.conf.${iface}.proxy_ndp`, 1);
   const { spawn } = require('child_process');
   try {
-    ndppd = spawn('ndppd', ['-c', '/tmp/ndppd.conf'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    ndppd = spawn('ndppd', ['-c', NDPPD_CONF], { stdio: ['ignore', 'pipe', 'pipe'] });
   } catch (e) {
     log('warn', `ndppd : ${e.message}`);
     return false;
