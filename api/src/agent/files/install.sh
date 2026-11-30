@@ -76,7 +76,30 @@ ok "droits root"
 ARCH="$(uname -m)"
 case "$ARCH" in x86_64|amd64|aarch64|arm64) ok "architecture $ARCH";; *) fail "Architecture $ARCH non prise en charge (x86_64 ou arm64 requis).";; esac
 [ "$(uname -s)" = "Linux" ] || fail "Système non pris en charge : Linux requis."
-for bin in curl awk grep; do command -v "$bin" >/dev/null 2>&1 || fail "Commande « $bin » introuvable : installez-la puis relancez."; done
+# Outils requis : installés automatiquement s'ils manquent (apt, dnf, yum, zypper, apk, pacman).
+pkg_install() {
+  if command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" >/dev/null 2>&1
+  elif command -v dnf >/dev/null 2>&1; then dnf install -y -q "$@" >/dev/null 2>&1
+  elif command -v yum >/dev/null 2>&1; then yum install -y -q "$@" >/dev/null 2>&1
+  elif command -v zypper >/dev/null 2>&1; then zypper -nq install "$@" >/dev/null 2>&1
+  elif command -v apk >/dev/null 2>&1; then apk add -q "$@" >/dev/null 2>&1
+  elif command -v pacman >/dev/null 2>&1; then pacman -Sy --noconfirm "$@" >/dev/null 2>&1
+  else return 1; fi
+}
+MISSING=""
+for bin in curl awk grep ip ss; do command -v "$bin" >/dev/null 2>&1 || MISSING="$MISSING $bin"; done
+if [ -n "$MISSING" ]; then
+  PKGS="ca-certificates"
+  for b in $MISSING; do case "$b" in ip|ss) PKGS="$PKGS iproute2";; awk) PKGS="$PKGS gawk";; *) PKGS="$PKGS $b";; esac; done
+  pkg_install $PKGS || pkg_install $(echo "$PKGS" | sed 's/iproute2/iproute/') || true
+  for bin in curl awk grep; do command -v "$bin" >/dev/null 2>&1 || fail "Commande « $bin » introuvable et installation automatique impossible : installez-la puis relancez."; done
+  ok "outils installés :$MISSING"
+else
+  ok "outils requis présents"
+fi
+# Modules noyau utiles (IPv6, pare-feu) : chargés si possible, sans erreur s'ils sont intégrés au noyau.
+for m in ipv6 ip6_tables ip_tables; do modprobe "$m" >/dev/null 2>&1 || true; done
+
 
 # ── Ressources ──
 DISK_MB=$(df -Pm / 2>/dev/null | awk 'NR==2 {print $4}')

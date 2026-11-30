@@ -338,3 +338,11 @@ textarea.input { resize: vertical; min-height: 4.5rem; }
 .install-steps li.bad .dot { background: var(--red); border-color: transparent; color: #fff; }
 .spinner-sm { width: 10px; height: 10px; border-width: 2px; }
 @keyframes pulse { 50% { opacity: 0.45; } }
+
+/* Barres de défilement discrètes (fines, visibles seulement au survol) */
+* { scrollbar-width: thin; scrollbar-color: transparent transparent; }
+*:hover { scrollbar-color: rgb(127 127 127 / 0.35) transparent; }
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: transparent; border-radius: 999px; }
+*:hover::-webkit-scrollbar-thumb { background: rgb(127 127 127 / 0.35); }

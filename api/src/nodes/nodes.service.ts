@@ -528,10 +528,7 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
     for (const ip of v4) out.push(make(`${n.user}-ip-${ip}`, isPublic4(ip) ? ip : n.net.publicIpv4 || ip));
     const v6ok = n.ipv6Enabled && (n.net.v6mode === 'routed' || n.net.v6mode === 'ndp');
     if (v6ok) for (const ip of n.ipv6List) out.push(make(`${n.user}-ip-${ip.replace(/:/g, '_')}`, ip));
-    if (n.rotationLines) {
-      if (v4.length > 1) out.push(make(`${n.user}-v4`, n.net.publicIpv4 || v4[0], true));
-      if (v6ok && n.ipv6List.length) out.push(make(`${n.user}-v6`, n.net.publicIpv6 || n.ipv6List[0], true));
-    }
+    // Plus de lignes « rotatives » séparées : avec la rotation, CHAQUE ligne change déjà d'IP à chaque connexion (elles faisaient doublon).
     return out;
   }
 

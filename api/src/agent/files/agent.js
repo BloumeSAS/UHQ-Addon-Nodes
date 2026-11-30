@@ -8,7 +8,7 @@
  *  - Sert un proxy HTTP (CONNECT + requêtes absolues) authentifié, limité aux IP du panel, qui SORT par l'IP demandée.
  * Aucune dépendance npm : Node.js seul.
  */
-const AGENT_VERSION = '1.5.0';
+const AGENT_VERSION = '1.6.0';
 // Résolutions DNS / sockets : la réserve de fils de libuv (4 par défaut) limitait le nombre de connexions ouvertes en parallèle.
 process.env.UV_THREADPOOL_SIZE = process.env.UV_THREADPOOL_SIZE || '64';
 
@@ -483,6 +483,21 @@ function capabilities() {
 // ───────────────────────────── réseau ─────────────────────────────
 
 /** Prépare tout le réseau : réappliqué à CHAQUE démarrage du conteneur (c'est la persistance : Docker relance l'agent au boot). */
+/** Réglages noyau pour des dizaines de milliers d'adresses et de connexions (table de voisins, routes, ports, fichiers). */
+function tuneKernel() {
+  const set = [
+    ['net.ipv6.neigh.default.gc_thresh1', 4096], ['net.ipv6.neigh.default.gc_thresh2', 65536], ['net.ipv6.neigh.default.gc_thresh3', 131072],
+    ['net.ipv6.route.max_size', 262144], ['net.ipv6.conf.all.max_addresses', 0], [`net.ipv6.conf.${iface}.max_addresses`, 0],
+    ['net.ipv4.ip_local_port_range', '1024 65535'], ['net.core.somaxconn', 65535], ['net.ipv4.tcp_max_syn_backlog', 65535],
+    ['net.ipv4.tcp_fin_timeout', 15], ['net.ipv4.tcp_tw_reuse', 1], ['fs.file-max', 2097152],
+  ];
+  for (const [k, v] of set) {
+    try {
+      writeSysctl(k, v);
+    } catch {}
+  }
+}
+
 async function setupNetwork() {
   iface = defaultIface();
   const want = config || {};
@@ -517,6 +532,7 @@ async function setupNetwork() {
   if (v6prefix && want.ipv6Enabled !== false) {
     await repairIpv6();
     writeSysctl('net.ipv6.ip_nonlocal_bind', 1);
+    tuneKernel();
 
     // 0) Témoin : l'adresse principale du serveur sort-elle en IPv6 ? Sinon, inutile d'aller plus loin (pas de route IPv6).
     let mainOk = false;
@@ -526,11 +542,12 @@ async function setupNetwork() {
       if (!base.ok) log('warn', `IPv6 : l'adresse principale ${publicIpv6} ne sort pas non plus (${base.why}) — connectivité IPv6 du serveur à vérifier.`);
     }
     // Préfixes candidats : celui imposé, sinon le plus large détecté (/48, /56…) puis le /64 de l'adresse principale.
+    // Le /64 de l'adresse principale d'abord (cas de loin le plus courant chez les hébergeurs), puis le préfixe plus large détecté.
     let cands = [widest];
-    if (!forced && main && widest.len < 64) cands.push(makePrefix(main.address, 64));
+    if (!forced && main && widest.len < 64) cands = [makePrefix(main.address, 64), widest];
     const last = readJson(PREFIX_FILE);
     const lastIdx = last ? cands.findIndex((c) => prefixStr(c) === last.prefix) : -1;
-    if (lastIdx > 0) cands = [cands[lastIdx], ...cands.filter((_, i) => i !== lastIdx)];
+    if (lastIdx > 0 && cands[lastIdx].len === 64) cands = [cands[lastIdx], ...cands.filter((_, i) => i !== lastIdx)];
     for (const cand of cands) {
       v6prefix = cand;
       v6set = new Set((want.ipv6List || []).filter((a) => inPrefix(a, cand)));
@@ -583,9 +600,12 @@ function nextV6(whole) {
   if (whole) return randomInPrefix(v6prefix);
   if (!rot6.length) rot6 = [...v6set];
   if (!rot6.length) return null;
-  const ip = rot6.shift();
-  rot6.push(ip);
-  return ip;
+  for (let k = 0; k < 20; k++) {
+    const ip = rot6.shift();
+    rot6.push(ip);
+    if (!isBadV6(ip) || k === 19) return ip;
+  }
+  return null;
 }
 /** Mode « adresses posées » + rotation : toutes les 3 s, les adresses utilisées (et libres) sont remplacées par des neuves du préfixe. */
 let refreshing = false;
@@ -603,8 +623,12 @@ async function refreshUsed() {
       usedV6.delete(a);
       v6set.delete(a);
     }
-    for (const a of fresh) v6set.add(a);
-    rot6 = rot6.filter((a) => v6set.has(a)).concat(fresh);
+    // Une adresse toute neuve n'est utilisée qu'après 8 s : le routeur de l'hébergeur doit d'abord la découvrir (NDP).
+    rot6 = rot6.filter((a) => v6set.has(a));
+    setTimeout(() => {
+      for (const a of fresh) v6set.add(a);
+      rot6 = rot6.concat(fresh);
+    }, 8000).unref();
     try {
       writeJson(ASSIGNED_FILE, [...v6set]);
     } catch {}
@@ -704,7 +728,7 @@ function dial(host, port, egress) {
             else inUse.delete(localAddress);
           });
         }
-        const t = setTimeout(() => up.destroy(new Error('timeout')), 10000);
+        const t = setTimeout(() => up.destroy(new Error('timeout')), family === 6 ? 5000 : 10000);
         up.once('connect', () => {
           clearTimeout(t);
           resolve(up);
@@ -717,6 +741,47 @@ function dial(host, port, egress) {
     };
     tryFamily(egress.family, egress.ip);
   });
+}
+
+/** Adresses IPv6 qui viennent d'échouer : écartées 10 min de la rotation. */
+const badV6 = new Map();
+/** Connexion sortante robuste : une adresse IPv6 qui ne répond pas est aussitôt remplacée par une autre (3 essais), puis par l'adresse principale. */
+async function dialRobust(host, port, egress, pinned) {
+  if (egress.family !== 6) return dial(host, port, egress);
+  // Ligne par IP sans rotation : l'adresse est imposée, un seul nouvel essai sur la même adresse.
+  if (pinned) return dial(host, port, egress).catch(() => dial(host, port, egress));
+  let last;
+  const tried = new Set();
+  let cur = egress;
+  for (let i = 0; i < 4; i++) {
+    tried.add(cur.ip);
+    try {
+      return await dial(host, port, cur);
+    } catch (e) {
+      last = e;
+      if (/pas d'adresse|destination interdite/.test(String(e && e.message))) throw e;
+      badV6.set(cur.ip, Date.now());
+    }
+    let next = null;
+    const whole = v6mode === 'routed' || (v6mode === 'ndp' && !v6set.listedOnly);
+    for (let k = 0; k < 5 && !next; k++) {
+      const c = nextV6(whole);
+      if (c && !tried.has(c) && !isBadV6(c)) next = c;
+    }
+    if (!next && i === 2 && publicIpv6 && !tried.has(publicIpv6)) next = publicIpv6;
+    if (!next) break;
+    cur = { ip: next, family: 6 };
+  }
+  throw last || new Error('aucune adresse IPv6 joignable');
+}
+function isBadV6(ip) {
+  const t = badV6.get(ip);
+  if (!t) return false;
+  if (Date.now() - t > 600000) {
+    badV6.delete(ip);
+    return false;
+  }
+  return true;
 }
 
 function pipeCounted(a, b) {
@@ -780,6 +845,7 @@ function handle(sock) {
     }
     const egress = egressFor(user);
     if (!egress) return deny(sock, 403, 'Egress Not Available');
+    const pinned = !config.rotate && user.startsWith(`${config.user}-ip-`);
     sock.setTimeout(0);
     try {
       if (method === 'CONNECT') {
@@ -791,7 +857,7 @@ function handle(sock) {
           counters.smtp += 1;
           return deny(sock, 403, 'Forbidden');
         }
-        const up = await dial(host, port, egress);
+        const up = await dialRobust(host, port, egress, pinned);
         sock.write('HTTP/1.1 200 Connection established\r\n\r\n');
         if (rest.length) up.write(rest);
         pipeCounted(sock, up);
@@ -804,7 +870,7 @@ function handle(sock) {
         counters.smtp += 1;
         return deny(sock, 403, 'Forbidden');
       }
-      const up = await dial(u.hostname.replace(/^\[|\]$/g, ''), Number(u.port) || 80, egress);
+      const up = await dialRobust(u.hostname.replace(/^\[|\]$/g, ''), Number(u.port) || 80, egress, pinned);
       const kept = headers.filter((h) => !/^(proxy-authorization|proxy-connection|connection|keep-alive):/i.test(h));
       up.write(`${method} ${u.pathname}${u.search} ${version || 'HTTP/1.1'}\r\n${kept.join('\r\n')}\r\nConnection: close\r\n\r\n`);
       if (rest.length) up.write(rest);
