@@ -237,7 +237,10 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
 
   status(n: NodeRec): 'pending' | 'online' | 'offline' {
     if (!n.enrolled) return 'pending';
-    return n.lastSeen && Date.now() - n.lastSeen < this.settings.offlineAfterSec * 1000 ? 'online' : 'offline';
+    // Seuil minimal de 60 s (un battement toutes les 5 s : 12 battements manqués), 5 min pendant une préparation réseau ou une mise à jour.
+    const busy = !!n.settling || (!!n.lastUpdateAt && Date.now() - n.lastUpdateAt < 10 * 60_000);
+    const limit = Math.max(this.settings.offlineAfterSec, 60) * 1000 * (busy ? 5 : 1);
+    return n.lastSeen && Date.now() - n.lastSeen < limit ? 'online' : 'offline';
   }
 
   /** Vue publique (admin) d'une node : jamais le secret ni l'empreinte du jeton. */

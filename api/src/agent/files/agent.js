@@ -8,7 +8,7 @@
  *  - Sert un proxy HTTP (CONNECT + requêtes absolues) authentifié, limité aux IP du panel, qui SORT par l'IP demandée.
  * Aucune dépendance npm : Node.js seul.
  */
-const AGENT_VERSION = '1.7.1';
+const AGENT_VERSION = '1.7.2';
 // Résolutions DNS / sockets : la réserve de fils de libuv (4 par défaut) limitait le nombre de connexions ouvertes en parallèle.
 process.env.UV_THREADPOOL_SIZE = process.env.UV_THREADPOOL_SIZE || '64';
 
@@ -540,6 +540,22 @@ function tuneKernel() {
       writeSysctl(k, v);
     } catch {}
   }
+}
+
+/** Préparations réseau mises en file (jamais deux à la fois) et SANS bloquer le battement de cœur : la node reste « en ligne »
+ *  pendant qu'elle pose des dizaines de milliers d'adresses (avant : plusieurs minutes sans battement → « hors ligne »). */
+let netQueue = Promise.resolve();
+function queueNet() {
+  settling = true;
+  const run = netQueue.then(() => setupNetwork()).catch((e) => log('error', `Réseau : ${e.message}`));
+  netQueue = run;
+  run.finally(() => {
+    if (netQueue === run) {
+      settling = false;
+      if (config) applyProxy();
+    }
+  });
+  return run;
 }
 
 async function setupNetwork() {
@@ -1083,7 +1099,7 @@ async function runCommand(cmd) {
         return;
       }
       case 'resync':
-        await setupNetwork();
+        await queueNet();
         done(true, `IPv4 : ${net4.length}, IPv6 : ${v6mode}`);
         return;
       case 'update':
@@ -1177,10 +1193,7 @@ async function flush() {
       try {
         writeJson(CONFIG_FILE, config);
       } catch {}
-      if (netChanged) {
-        settling = true;
-        await setupNetwork().finally(() => (settling = false));
-      }
+      if (netChanged) void queueNet();
       applyProxy();
     }
     for (const c of (r && r.commands) || []) void runCommand(c);
@@ -1197,9 +1210,15 @@ async function main() {
     netKey = JSON.stringify([config.ipv4Extra, config.ipv6Prefix, config.ipv6List, config.ipv6Enabled, (config.adv || {}).v6Mode, (config.adv || {}).prefixLen]);
   }
   // Réseau préparé AVANT l'inscription : les capacités détectées (type, IPv4, préfixe IPv6, mode) partent dès la poignée de main.
-  await setupNetwork().catch((e) => log('error', `Réseau : ${e.message}`));
-  if (config) applyProxy();
-  settling = false;
+  // Node déjà inscrite : réseau préparé en arrière-plan, le battement part tout de suite. Première inscription : on attend (capacités).
+  if (state) {
+    if (config) applyProxy();
+    void queueNet();
+  } else {
+    await setupNetwork().catch((e) => log('error', `Réseau : ${e.message}`));
+    if (config) applyProxy();
+    settling = false;
+  }
   while (!state) {
     try {
       await enroll();
@@ -1221,7 +1240,7 @@ async function main() {
       if (v6mode === 'failed' && Date.now() > netRetryAt) {
         netRetryAt = Date.now() + 30 * 60_000;
         log('info', 'IPv6 : nouvel essai automatique.');
-        await setupNetwork().catch((e) => log('error', `Réseau : ${e.message}`));
+        void queueNet();
       }
     } catch (e) {
       fails += 1;
@@ -1232,7 +1251,7 @@ async function main() {
         config = null;
       } else if (fails === 1 || fails % 12 === 0) log('warn', `Panel injoignable : ${e.message}`);
     }
-    await new Promise((r) => setTimeout(r, fails ? Math.min(30000, 5000 * fails) : 5000));
+    await new Promise((r) => setTimeout(r, fails ? Math.min(10000, 3000 * fails) : 5000));
   }
 }
 
