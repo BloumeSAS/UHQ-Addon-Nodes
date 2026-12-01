@@ -7,5 +7,5 @@ RUN apt-get update \
 WORKDIR /app
 COPY agent.js ./
 ENV NODE_ENV=production
-ENTRYPOINT ["/usr/bin/tini", "--"]
+ENTRYPOINT ["/usr/bin/tini", "-s", "--"]
 CMD ["node", "agent.js"]
