@@ -157,7 +157,7 @@ else ok "panel joignable"; fi
 
 # ── Réseau : sorties publiques ──
 PUB4="$(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' | grep -Ev '^(10\.|127\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.)' | sort -u | tr '\n' ' ')"
-PUB6="$(ip -6 -o addr show scope global 2>/dev/null | awk '{print $4}' | grep -Eiv '^(f[cd]|fe8|2001:db8)' | sort -u | tr '\n' ' ')"
+PUB6="$(ip -6 -o addr show scope global 2>/dev/null | grep -v '/128 .*nodad' | awk '{print $4}' | grep -Eiv '^(f[cd]|fe8|2001:db8)' | sort -u | tr '\n' ' ')"
 NAT4=""
 if [ -z "$PUB4" ] && [ -n "$(ip -4 route show default 2>/dev/null)" ]; then NAT4="$(curl -4 -fsS --max-time 8 https://api.ipify.org 2>/dev/null || true)"; fi
 if [ -n "$PUB4$NAT4" ] && [ -n "$PUB6" ]; then TYPE="dual-stack (IPv4 + IPv6)"; elif [ -n "$PUB6" ]; then TYPE="ipv6-only (IPv6 seule)"; elif [ -n "$PUB4$NAT4" ]; then TYPE="ipv4-only (IPv4 seule)"; else TYPE=""; fi
