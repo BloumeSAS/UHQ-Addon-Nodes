@@ -6,11 +6,13 @@ BUILD_DIR="${BUILD_DIR:-/data/build}"
 HOST_DATA="${HOST_DATA:-/opt/uhq-node}"
 cd "$BUILD_DIR"
 docker build -q -t uhq-node-agent:latest . >/dev/null
+docker stop -t 300 uhq-node >/dev/null 2>&1 || true
 docker rm -f uhq-node >/dev/null 2>&1 || true
 OSREL=""
 [ -f /etc/os-release ] && OSREL="-v /etc/os-release:/host-os-release:ro"
 docker run -d --name uhq-node \
   --restart unless-stopped \
+  --stop-timeout 300 \
   --network host \
   --pid host \
   --privileged \

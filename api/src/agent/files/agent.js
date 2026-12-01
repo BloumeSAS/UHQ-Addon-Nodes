@@ -8,7 +8,7 @@
  *  - Sert un proxy HTTP (CONNECT + requêtes absolues) authentifié, limité aux IP du panel, qui SORT par l'IP demandée.
  * Aucune dépendance npm : Node.js seul.
  */
-const AGENT_VERSION = '1.7.3';
+const AGENT_VERSION = '1.8.0';
 // Résolutions DNS / sockets : la réserve de fils de libuv (4 par défaut) limitait le nombre de connexions ouvertes en parallèle.
 process.env.UV_THREADPOOL_SIZE = process.env.UV_THREADPOOL_SIZE || '64';
 
@@ -1288,4 +1288,55 @@ async function main() {
 
 process.on('uncaughtException', (e) => log('error', `Exception : ${e && e.stack ? e.stack.split('\n')[0] : e}`));
 process.on('unhandledRejection', (e) => log('error', `Rejet : ${e && e.message ? e.message : e}`));
-main();
+/** Arrêt propre (docker stop) : adresses posées retirées, ndppd et pare-feu SMTP nettoyés, puis sortie. */
+let stopping = false;
+async function shutdown(sig) {
+  if (stopping) return;
+  stopping = true;
+  log('info', `Arrêt demandé (${sig}) : nettoyage du réseau…`);
+  try {
+    if (server) server.close();
+    await teardownNetwork();
+  } catch (e) {
+    log('warn', `Nettoyage : ${e.message}`);
+  }
+  process.exit(0);
+}
+
+/** Commandes manuelles sur la node : `docker exec uhq-node node agent.js <commande>`. */
+async function cli(cmd) {
+  if (cmd === 'update') {
+    if (!state) throw new Error("node non inscrite : relancez la commande d'installation");
+    console.log('Téléchargement de la dernière version de l\'agent…');
+    await downloadBuild();
+    await runHelper('update.sh');
+    console.log("Mise à jour lancée : l'agent est reconstruit puis redémarré (environ 1 minute).");
+    return;
+  }
+  if (cmd === 'status') {
+    const cfg = readJson(CONFIG_FILE) || {};
+    console.log(JSON.stringify({ version: AGENT_VERSION, nodeId: state && state.nodeId, panel: state && state.base, port: cfg.port, ipv6Mode: (cfg.adv || {}).v6Mode || 'auto', ipv6Listed: (cfg.ipv6List || []).length }, null, 2));
+    return;
+  }
+  if (cmd === 'cleanup') {
+    iface = defaultIface();
+    await cleanLeftovers();
+    console.log('Adresses IPv6 posées par l\'agent retirées.');
+    return;
+  }
+  console.log('Commandes : update | status | cleanup');
+}
+
+if (process.argv[2]) {
+  cli(process.argv[2]).then(
+    () => process.exit(0),
+    (e) => {
+      console.error(`Erreur : ${e.message}`);
+      process.exit(1);
+    },
+  );
+} else {
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  main();
+}

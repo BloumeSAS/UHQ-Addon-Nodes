@@ -459,6 +459,55 @@ function Installs({ list }: { list: InstallView[] }) {
 }
 
 /** Ajout d'une node : la commande est affichée directement ; le script fait le reste sur le serveur (vérifications, questions, installation). */
+
+/** Options du script d'installation, ajoutées à la commande par des interrupteurs. */
+function InstallOptions({ command }: { command: string }) {
+  const t = useT();
+  const [o, setO] = useState({ yes: true, mode: '' as '' | 'ipv4-only' | 'ipv6-only', name: '', port: '' });
+  const flags = [
+    o.yes && '--yes',
+    o.mode && `--${o.mode}`,
+    o.name.trim() && `--name "${o.name.trim().replace(/["\\$`]/g, '')}"`,
+    /^\d{4,5}$/.test(o.port) && `--port ${o.port}`,
+  ].filter(Boolean);
+  const full = flags.length ? command.replace(/\| ?sudo bash\s*$/, `| sudo bash -s -- ${flags.join(' ')}`) : command;
+  return (
+    <div className="stack-sm">
+      <div className="cred"><code>{full}</code><CopyButton text={full} /></div>
+      <Switch checked={o.yes} onChange={(v) => setO({ ...o, yes: v })} label={`--yes — ${t('opt.yes')}`} />
+      <Switch checked={o.mode === 'ipv4-only'} onChange={(v) => setO({ ...o, mode: v ? 'ipv4-only' : '' })} label={`--ipv4-only — ${t('opt.v4')}`} />
+      <Switch checked={o.mode === 'ipv6-only'} onChange={(v) => setO({ ...o, mode: v ? 'ipv6-only' : '' })} label={`--ipv6-only — ${t('opt.v6')}`} />
+      <div className="form-grid">
+        <Field label={`--name — ${t('opt.name')}`}><input className="input" value={o.name} maxLength={50} placeholder={t('opt.namePh')} onChange={(e) => setO({ ...o, name: e.target.value })} /></Field>
+        <Field label={`--port — ${t('opt.port')}`}><input className="input" type="number" min={1024} max={65535} value={o.port} placeholder="28900" onChange={(e) => setO({ ...o, port: e.target.value })} /></Field>
+      </div>
+    </div>
+  );
+}
+
+/** Commandes à lancer en SSH sur la node (mise à jour manuelle, arrêt, journaux…). */
+function NodeCommands() {
+  const t = useT();
+  const cmds: [string, string][] = [
+    ['update', 'docker exec uhq-node node agent.js update'],
+    ['status', 'docker exec uhq-node node agent.js status'],
+    ['logs', 'docker logs -f --tail 100 uhq-node'],
+    ['restart', 'docker restart -t 300 uhq-node'],
+    ['stop', 'docker stop -t 300 uhq-node'],
+    ['start', 'docker start uhq-node'],
+    ['cleanup', 'docker exec uhq-node node agent.js cleanup'],
+    ['uninstall', 'docker stop -t 300 uhq-node; docker rm uhq-node; docker rmi uhq-node-agent:latest; rm -rf /opt/uhq-node'],
+  ];
+  return (
+    <div className="stack-sm">
+      <p className="text-sm text-muted">{t('cmd.hint')}</p>
+      {cmds.map(([id, c]) => (
+        <Field key={id} label={t(`cmd.${id}`)}><div className="cred"><code>{c}</code><CopyButton text={c} /></div></Field>
+      ))}
+    </div>
+  );
+}
+
 function JoinCard({ join, onRenewed }: { join: { command: string; expiresAt: number }; onRenewed: () => void }) {
   const t = useT();
   const { lang } = useAddon();
@@ -475,7 +524,7 @@ function JoinCard({ join, onRenewed }: { join: { command: string; expiresAt: num
     <Card title={<span className="row gap-2"><Icon name="plus" size={15} />{t('add')}</span>} right={<button className="btn btn-ghost btn-sm" onClick={renew} title={t('joinRenew')}><Icon name="refresh" size={13} />{t('joinRenew')}</button>}>
       <div className="stack-sm">
         <p className="text-sm text-muted">{t('joinText')}</p>
-        <div className="cred"><code>{join.command}</code><CopyButton text={join.command} /></div>
+        <InstallOptions command={join.command} />
         <p className="text-xs text-muted">{t('joinExpires', { time: fmtDateTime(new Date(join.expiresAt).toISOString(), lang) })} {t('joinSteps')}</p>
       </div>
     </Card>
@@ -494,7 +543,7 @@ function InstallDialog({ info, node, onClose }: { info: { command: string; expir
           <li>{t('installStep1')}</li>
           <li>{t('installStep2')}</li>
         </ol>
-        <div className="cred"><code>{info.command}</code><CopyButton text={info.command} /></div>
+        <InstallOptions command={info.command} />
         <p className="text-xs text-muted">{t('installExpires', { time: fmtDateTime(new Date(info.expiresAt).toISOString(), lang) })}</p>
         <Notice tone="info">{t('installFirewall', { port: info.port })}</Notice>
         <ol className="stack-sm text-sm" style={{ paddingLeft: '1.1rem' }} start={3}><li>{t('installStep3')}</li></ol>
@@ -675,6 +724,8 @@ function AccessTab({ n }: { n: NodeView }) {
       <Field label={t('pass')}><div className="cred"><code>{n.pass}</code><CopyButton text={n.pass} /></div></Field>
       <p className="text-xs text-muted">{t('formats', { u: n.user })}</p>
       {example && <Field label={t('example')}><div className="cred"><code>{example}</code><CopyButton text={example} /></div></Field>}
+      <h3 className="text-sm" style={{ fontWeight: 600, marginTop: '0.5rem' }}>{t('cmd.title')}</h3>
+      <NodeCommands />
     </div>
   );
 }
