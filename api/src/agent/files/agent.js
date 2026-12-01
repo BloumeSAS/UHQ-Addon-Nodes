@@ -652,7 +652,10 @@ async function setupNetwork() {
     if (v6mode === 'none') {
       v6mode = 'failed';
       v6prefix = cands[0] || widest;
-      if (mainOk) {
+      if (mainOk && adv().v6Mode !== 'auto') {
+        v6reason = 'filtered';
+        log('warn', `IPv6 : la méthode « ${adv().v6Mode} » imposée ne fonctionne pas sur ce serveur. Choisissez « Automatique » (ou une autre méthode) dans Configuration → Réglages avancés.`);
+      } else if (mainOk) {
         v6reason = 'filtered';
         log('warn', `IPv6 : seule l'adresse principale ${publicIpv6} sort ; toute autre adresse du préfixe est bloquée, même posée sur l'interface. L'hébergeur filtre les adresses (anti-usurpation) : demandez-lui de router le préfixe vers ce serveur ou de lever ce filtrage. Nouvel essai automatique toutes les 30 min.`);
       } else {
