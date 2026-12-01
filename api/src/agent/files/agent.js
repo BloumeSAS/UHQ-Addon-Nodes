@@ -8,7 +8,7 @@
  *  - Sert un proxy HTTP (CONNECT + requêtes absolues) authentifié, limité aux IP du panel, qui SORT par l'IP demandée.
  * Aucune dépendance npm : Node.js seul.
  */
-const AGENT_VERSION = '1.7.2';
+const AGENT_VERSION = '1.7.3';
 // Résolutions DNS / sockets : la réserve de fils de libuv (4 par défaut) limitait le nombre de connexions ouvertes en parallèle.
 process.env.UV_THREADPOOL_SIZE = process.env.UV_THREADPOOL_SIZE || '64';
 
@@ -330,8 +330,10 @@ const NDPPD_CONF = `${DATA}/ndppd.conf`;
 const PREFIX_FILE = `${DATA}/prefix6.json`; // dernier préfixe qui a fonctionné : essayé en premier (sinon /48 et /64 alternent à chaque nouvelle liste du panel)
 /** Retire les adresses posées sur l'interface par le repli « adresses posées ». */
 async function removeAssigned(list) {
-  for (let i = 0; i < list.length; i += 2000) {
-    await sh('ip', ['-6', '-force', '-batch', '-'], list.slice(i, i + 2000).map((a) => `addr del ${a}/128 dev ${iface || defaultIface()}`).join('\n') + '\n', 120000);
+  // Par paquets de 500 avec une pause : retirer des milliers d'adresses d'un coup saturait le noyau et systemd-resolved (serveur figé, SSH injoignable).
+  for (let i = 0; i < list.length; i += 500) {
+    await sh('ip', ['-6', '-force', '-batch', '-'], list.slice(i, i + 500).map((a) => `addr del ${a}/128 dev ${iface || defaultIface()}`).join('\n') + '\n', 120000);
+    await new Promise((r) => setTimeout(r, 300));
   }
   v6assigned = false;
   try {
@@ -341,7 +343,32 @@ async function removeAssigned(list) {
 /** Au démarrage : retire les adresses posées par un agent précédent arrêté sans nettoyage (liste mémorisée sur disque). */
 async function cleanLeftovers() {
   const prev = readJson(ASSIGNED_FILE);
-  if (Array.isArray(prev) && prev.length) await removeAssigned(prev.filter((a) => net.isIPv6(String(a))));
+  const set = new Set(Array.isArray(prev) ? prev.filter((a) => net.isIPv6(String(a))) : []);
+  // Restes non mémorisés (agent coupé pendant une pose) : toute /128 « nodad » de l'interface vient de l'agent.
+  const out = (await sh('ip', ['-6', '-o', 'addr', 'show', 'dev', iface || defaultIface(), 'scope', 'global'], null, 60000)).out;
+  for (const line of out.split('\n')) {
+    const m = /inet6 ([0-9a-f:]+)\/128 .*nodad/i.exec(line);
+    if (m) set.add(m[1]);
+  }
+  if (set.size) {
+    log('info', `IPv6 : retrait de ${set.size} adresses posées précédemment (par paquets, sans surcharger le serveur).`);
+    await removeAssigned([...set]);
+  }
+}
+
+/** Réglages de l'HÔTE (conteneur lancé avec --pid host) : systemd-resolved surveille chaque adresse des interfaces pour LLMNR / mDNS
+ *  et monte à 100 % de CPU avec des milliers d'adresses IPv6 → ces deux fonctions, inutiles sur un serveur, sont coupées. */
+let hostTuned = false;
+async function tuneHost() {
+  if (hostTuned) return;
+  hostTuned = true;
+  const script =
+    "if systemctl is-active --quiet systemd-resolved 2>/dev/null && [ ! -f /etc/systemd/resolved.conf.d/99-uhq.conf ]; then " +
+    "mkdir -p /etc/systemd/resolved.conf.d && printf '[Resolve]\\nLLMNR=no\\nMulticastDNS=no\\n' > /etc/systemd/resolved.conf.d/99-uhq.conf && " +
+    "systemctl restart systemd-resolved && echo resolved; fi";
+  const r = await sh('nsenter', ['-t', '1', '-m', '-u', '-i', '-n', '-p', '--', 'sh', '-c', script], null, 30000);
+  if (r.ok && r.out.includes('resolved')) log('info', 'Hôte : LLMNR et mDNS de systemd-resolved coupés (évite la surcharge avec des milliers d\'adresses IPv6).');
+  else if (!r.ok && !/No such process|Operation not permitted|cannot open/i.test(r.out)) log('warn', `Hôte : réglage de systemd-resolved impossible (${r.out.slice(0, 120)}).`);
 }
 
 /** Essaie un préfixe : routé, puis ndppd, puis adresses posées sur l'interface. true = une méthode fonctionne (v6mode est réglé). */
@@ -560,6 +587,7 @@ function queueNet() {
 
 async function setupNetwork() {
   iface = defaultIface();
+  await tuneHost().catch(() => {});
   const want = config || {};
   for (const ip of want.ipv4Extra || []) {
     if (!net.isIPv4(ip)) continue;

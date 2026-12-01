@@ -12,6 +12,7 @@ OSREL=""
 docker run -d --name uhq-node \
   --restart unless-stopped \
   --network host \
+  --pid host \
   --privileged \
   --log-opt max-size=10m --log-opt max-file=3 \
   -e HOST_DATA="$HOST_DATA" \
