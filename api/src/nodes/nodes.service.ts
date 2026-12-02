@@ -12,6 +12,15 @@ const INSTALL_TTL_MS = 2 * 3600_000;
 /** Adresses IPv6 listées par node (une ligne du pool chacune). */
 const MAX_V6 = 50_000;
 
+/** Retire les points en début et en fin de chaîne (sans expression régulière : saisie utilisateur). */
+function trimDots(v: string): string {
+  let a = 0;
+  let b = v.length;
+  while (a < b && v[a] === '.') a++;
+  while (b > a && v[b - 1] === '.') b--;
+  return v.slice(a, b);
+}
+
 /** Nettoie des réglages avancés reçus (valeurs bornées, listes filtrées). */
 export function cleanAdvanced(input: any, base: NodeAdvanced = DEFAULT_ADVANCED): NodeAdvanced {
   const o: NodeAdvanced = { ...DEFAULT_ADVANCED, ...base, blockedHosts: [...(base.blockedHosts ?? [])], blockedPorts: [...(base.blockedPorts ?? [])] };
@@ -29,7 +38,7 @@ export function cleanAdvanced(input: any, base: NodeAdvanced = DEFAULT_ADVANCED)
   if (input.maxMbps !== undefined) o.maxMbps = int(input.maxMbps, 0, 100_000, 0);
   if (input.blockedHosts !== undefined) {
     const list = (Array.isArray(input.blockedHosts) ? input.blockedHosts : String(input.blockedHosts).split(/[\s,;]+/))
-      .map((x: unknown) => String(x).trim().toLowerCase().replace(/^\*\./, '').replace(/^\.+|\.+$/g, ''))
+      .map((x: unknown) => trimDots(String(x).trim().toLowerCase().replace(/^\*\./, '')))
       .filter(Boolean);
     const bad = list.find((h: string) => !net.isIP(h) && !/^(?=.{1,253}$)([a-z0-9-]{1,63}\.)*[a-z0-9-]{1,63}$/.test(h));
     if (bad) throw new BadRequestException(`Site invalide : ${bad}`);
