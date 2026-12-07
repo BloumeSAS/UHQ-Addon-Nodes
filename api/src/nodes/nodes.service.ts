@@ -129,6 +129,7 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
   private panelIpsAt = 0;
   private poolsCheckAt = 0;
   private readonly syncing = new Set<string>();
+  private readonly sigMemo = new Map<string, { cheap: string; list: string[]; sig: string }>();
   readonly agentVersion: string;
 
   constructor(private readonly store: StoreService, private readonly panel: PanelService) {
@@ -592,8 +593,14 @@ export class NodesService implements OnModuleInit, OnModuleDestroy {
   async syncNode(n: NodeRec, force = false): Promise<void> {
     if (!n.category || this.syncing.has(n.id)) return;
     const online = this.status(n) === 'online' && n.enabled && !!n.stats?.proxy;
+    // Passe rapide : la supervision appelle cette méthode toutes les 10 s ; reconstruire 50 000 lignes + un hash SHA-256 pour rien coûtait cher.
+    // Si aucune entrée des lignes n'a changé (mêmes réglages, même tableau d'adresses), la signature précédente reste valable.
+    const cheap = JSON.stringify([n.category, online, n.host, n.net?.publicIpv4, n.net?.publicIpv6, n.net?.ipv4, n.ipv4Extra, n.net?.v6mode, n.port, n.user, n.pass, n.ipv6Enabled, n.ipv4Lines, n.caps?.node_type, n.country, n.ipv6List.length]);
+    const memo = this.sigMemo.get(n.id);
+    if (!force && memo && memo.cheap === cheap && memo.list === n.ipv6List && n.sync?.ok && n.sync.sig === memo.sig) return;
     const lines = this.lines(n);
     const sig = createHash('sha256').update(JSON.stringify([n.category, online, lines.map((l) => l.url)])).digest('hex');
+    this.sigMemo.set(n.id, { cheap, list: n.ipv6List, sig });
     if (!force && n.sync?.ok && n.sync.sig === sig) return;
     this.syncing.add(n.id);
     try {
