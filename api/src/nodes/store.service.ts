@@ -236,7 +236,7 @@ export class StoreService implements OnModuleInit {
     this.timer = setTimeout(() => {
       this.timer = null;
       this.persistNow();
-    }, 1000);
+    }, 4000); // regroupe les écritures : chaque heartbeat (5 s × N nodes) réécrivait tout le fichier, listes IPv6 comprises, de façon synchrone
   }
 
   persistNow(): void {
