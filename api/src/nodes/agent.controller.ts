@@ -16,7 +16,8 @@ export class AgentController {
   constructor(private readonly nodes: NodesService) {}
 
   private ip(req: Request): string {
-    const fwd = String(req.headers['x-forwarded-for'] ?? '').split(',')[0].trim();
+    // Dernière valeur seulement : elle est écrite par le reverse proxy (ou le panel) ; les précédentes viennent de l'appelant.
+    const fwd = String(req.headers['x-forwarded-for'] ?? '').split(',').pop()!.trim();
     return fwd || String(req.socket.remoteAddress ?? '');
   }
 
@@ -30,7 +31,7 @@ export class AgentController {
     const ip = this.ip(req);
     const f = this.fails.get(ip);
     this.fails.set(ip, f && Date.now() - f.at < 15 * 60_000 ? { n: f.n + 1, at: f.at } : { n: 1, at: Date.now() });
-    if (this.fails.size > 5000) this.fails.clear();
+    if (this.fails.size > 5000) this.fails.delete(this.fails.keys().next().value!);
   }
 
   private bearer(h: string | undefined) {
